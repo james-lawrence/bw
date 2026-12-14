@@ -11,9 +11,12 @@ import (
 
 	pp "github.com/james-lawrence/torrent/btprotocol"
 	"github.com/james-lawrence/torrent/connections"
+	"github.com/james-lawrence/torrent/dht"
 	"github.com/james-lawrence/torrent/dht/int160"
 	"github.com/james-lawrence/torrent/dht/krpc"
 	"github.com/james-lawrence/torrent/internal/bytesx"
+	"github.com/james-lawrence/torrent/internal/errorsx"
+	"github.com/james-lawrence/torrent/internal/langx"
 	"github.com/james-lawrence/torrent/internal/netx"
 	"github.com/james-lawrence/torrent/internal/userx"
 	"github.com/james-lawrence/torrent/storage"
@@ -32,6 +35,7 @@ type ClientConfig struct {
 	defaultCacheDirectory string
 	defaultStorage        storage.ClientImpl
 	defaultMetadata       MetadataStore
+	dht                   *dht.Server
 	extensionbits         pp.ExtensionBits // Our BitTorrent protocol extension bytes, sent in the BT handshakes.
 
 	UpnpID string
@@ -47,28 +51,33 @@ type ClientConfig struct {
 	// is dropped.
 	keepAliveTimeout time.Duration
 
+	// how often a connection's writer wakes up when it has nothing to do once a torrent enters endgame,
+	// shorter so requests that were fulfilled by other connections are cancelled promptly.
+	endgameIdleTimeout time.Duration
+
 	// Only applies to chunks uploaded to peers, to maintain responsiveness
 	// communicating local Client state to peers. Each limiter token
 	// represents one byte. The Limiter's burst must be large enough to fit a
 	// whole chunk, which is usually 16 KiB (see TorrentSpec.ChunkSize).
-	UploadRateLimiter *rate.Limiter
+	UploadRateLimiter limiter
 	// Rate limits all reads from connections to peers. Each limiter token
 	// represents one byte. The Limiter's burst must be bigger than the
 	// largest Read performed on a the underlying rate-limiting io.Reader
 	// minus one. This is likely to be the larger of the main read loop buffer
 	// (~4096), and the requested chunk size (~16KiB, see
 	// TorrentSpec.ChunkSize).
-	DownloadRateLimiter *rate.Limiter
+	DownloadRateLimiter limiter
 
 	maximumOutstandingRequests int
 
-	// Rate limit connection dialing
-	dialRateLimiter *rate.Limiter
 	// Number of dialing routines to run.
 	dialPoolSize uint16
 
+	// maximum number of BEP19 webseeds used by a torrent, a torrent can list hundreds of mirrors.
+	webseedLimit uint16
+
 	// rate limit for accepting connections
-	acceptRateLimiter *rate.Limiter
+	acceptRateLimiter limiter
 
 	HeaderObfuscationPolicy HeaderObfuscationPolicy
 
@@ -126,11 +135,11 @@ type ClientConfig struct {
 	Handshaker connections.Handshaker
 
 	ConnectionClosed func(ih int160.T, stats ConnStats, remaining int)
-	extensions       map[pp.ExtensionName]pp.ExtensionNumber
+	extensions       map[pp.ExtensionName]pp.Extension
 }
 
 func (cfg *ClientConfig) extension(id pp.ExtensionName) pp.ExtensionNumber {
-	return cfg.extensions[id]
+	return cfg.extensions[id].ID
 }
 
 func (cfg *ClientConfig) Storage() storage.ClientImpl {
@@ -140,8 +149,8 @@ func (cfg *ClientConfig) Storage() storage.ClientImpl {
 func (cfg *ClientConfig) AnnounceRequest(s *Client) tracker.Announce {
 	return tracker.Announce{
 		UserAgent: cfg.HTTPUserAgent,
-		ClientIp4: krpc.NewNodeAddrFromAddrPort(s.dht.DynamicAddrPort()),
-		ClientIp6: krpc.NewNodeAddrFromAddrPort(s.dht.DynamicAddrPort()),
+		ClientIp4: krpc.NewNodeAddrFromAddrPort(cfg.dht.DynamicAddrPort()),
+		ClientIp6: krpc.NewNodeAddrFromAddrPort(cfg.dht.DynamicAddrPort()),
 		Dialer:    cfg.dialer,
 	}
 }
@@ -182,12 +191,6 @@ func ClientConfigDialer(d netx.Dialer) ClientConfigOption {
 	}
 }
 
-func ClientConfigDialRateLimit(l *rate.Limiter) ClientConfigOption {
-	return func(cc *ClientConfig) {
-		cc.dialRateLimiter = l
-	}
-}
-
 // ClientConfigInfoLogger set the info logger
 func ClientConfigInfoLogger(l logging) ClientConfigOption {
 	return func(c *ClientConfig) {
@@ -210,7 +213,7 @@ func ClientConfigSeed(b bool) ClientConfigOption {
 
 // ClientConfigIdleTimeout unload torrents from memory once they have had no activity for
 // the given duration. a seeding torrent with connections is never idle. the torrent remains
-// on disk and is reloaded when a peer connects. zero disables idle unloading.
+// on disk and is reloaded when a peer connects. defaults to 5 minutes, zero disables idle unloading.
 func ClientConfigIdleTimeout(d time.Duration) ClientConfigOption {
 	return func(c *ClientConfig) {
 		c.idleTimeout = d
@@ -223,6 +226,15 @@ func ClientConfigIdleTimeout(d time.Duration) ClientConfigOption {
 func ClientConfigKeepAlive(d time.Duration) ClientConfigOption {
 	return func(c *ClientConfig) {
 		c.keepAliveTimeout = d
+	}
+}
+
+// ClientConfigEndgameIdleTimeout how often a connection's writer wakes up when idle once a torrent enters
+// endgame, where chunks are requested from multiple connections and the losers need to be cancelled promptly.
+// defaults to 250 milliseconds.
+func ClientConfigEndgameIdleTimeout(d time.Duration) ClientConfigOption {
+	return func(c *ClientConfig) {
+		c.endgameIdleTimeout = d
 	}
 }
 
@@ -267,7 +279,7 @@ func ClientConfigFirewall(fw connections.FirewallStateful) ClientConfigOption {
 func ClientConfigPEX(b bool) ClientConfigOption {
 	return func(cc *ClientConfig) {
 		if b {
-			cc.extensions[pp.ExtensionNamePex] = pp.PEXExtendedID
+			cc.extensions[pp.ExtensionNamePex] = pp.Extension{ID: pp.PEXExtendedID}
 		} else {
 			delete(cc.extensions, pp.ExtensionNamePex)
 		}
@@ -277,7 +289,7 @@ func ClientConfigPEX(b bool) ClientConfigOption {
 func ClientConfigMetadata(b bool) ClientConfigOption {
 	return func(cc *ClientConfig) {
 		if b {
-			cc.extensions[pp.ExtensionNameMetadata] = pp.MetadataExtendedID
+			cc.extensions[pp.ExtensionNameMetadata] = pp.Extension{ID: pp.MetadataExtendedID, Private: true}
 		} else {
 			delete(cc.extensions, pp.ExtensionNameMetadata)
 		}
@@ -290,11 +302,11 @@ func ClientConfigExtension(name pp.ExtensionName) ClientConfigOption {
 			maxid pp.ExtensionNumber = pp.ExtendedIdMax - 1
 		)
 
-		for _, id := range cc.extensions {
-			maxid = max(maxid, id)
+		for _, ext := range cc.extensions {
+			maxid = max(maxid, ext.ID)
 		}
 
-		cc.extensions[name] = maxid + 1
+		cc.extensions[name] = pp.Extension{ID: maxid + 1}
 	}
 }
 
@@ -307,6 +319,23 @@ func ClientConfigExtensionBits(bits ...uint) ClientConfigOption {
 func ClientConfigMaxOutstandingRequests(n int) ClientConfigOption {
 	return func(cc *ClientConfig) {
 		cc.maximumOutstandingRequests = n
+	}
+}
+
+// ClientConfigDHT specify the dht server the client uses to identify itself and discover peers.
+// the dht is bound to sockets separately (see Gateway.Bind). nil is ignored, clients default to
+// a socketless dht server.
+func ClientConfigDHT(d *dht.Server) ClientConfigOption {
+	return func(cc *ClientConfig) {
+		cc.dht = d
+	}
+}
+
+// OptionDefaultDHT gives the client a socketless dht server if it doesn't have one. use
+// ClientConfigDHT to provide a server.
+func OptionDefaultDHT(cc *ClientConfig) {
+	if cc.dht == nil {
+		cc.dht = errorsx.Must(dht.NewServer(32))
 	}
 }
 
@@ -330,6 +359,13 @@ func ClientConfigDialTimeouts(healthy, starving time.Duration) ClientConfigOptio
 func ClientConfigDialPoolSize[T constraints.Integer](n T) ClientConfigOption {
 	return func(cc *ClientConfig) {
 		cc.dialPoolSize = max(uint16(n), 1)
+	}
+}
+
+// specify the maximum number of webseeds a torrent uses, chosen at random from its url-list.
+func ClientConfigWebseedLimit[T constraints.Integer](n T) ClientConfigOption {
+	return func(cc *ClientConfig) {
+		cc.webseedLimit = max(uint16(n), 1)
 	}
 }
 
@@ -358,21 +394,21 @@ func ClientConfigMaxConnecting[T constraints.Integer](connecting T) ClientConfig
 }
 
 // specify the global capacity for uploading pieces to peers.
-func ClientConfigUploadLimit(l *rate.Limiter) ClientConfigOption {
+func ClientConfigUploadLimit(l limiter) ClientConfigOption {
 	return func(cc *ClientConfig) {
 		cc.UploadRateLimiter = l
 	}
 }
 
 // specify the global capacity for downloading pieces from peers.
-func ClientConfigDownloadLimit(l *rate.Limiter) ClientConfigOption {
+func ClientConfigDownloadLimit(l limiter) ClientConfigOption {
 	return func(cc *ClientConfig) {
 		cc.DownloadRateLimiter = l
 	}
 }
 
 // specify the global capacity for accepting inbound connections
-func ClientConfigAcceptLimit(l *rate.Limiter) ClientConfigOption {
+func ClientConfigAcceptLimit(l limiter) ClientConfigOption {
 	return func(cc *ClientConfig) {
 		cc.acceptRateLimiter = l
 	}
@@ -394,7 +430,7 @@ func ClientConfigHandshakeTimeout(d time.Duration) ClientConfigOption {
 
 // NewDefaultClientConfig default client configuration.
 func NewDefaultClientConfig(mdstore MetadataStore, store storage.ClientImpl, options ...ClientConfigOption) *ClientConfig {
-	cc := &ClientConfig{
+	return new(langx.Clone(ClientConfig{
 		defaultCacheDirectory:          userx.DefaultCacheDirectory("torrents"),
 		defaultMetadata:                mdstore,
 		defaultStorage:                 store,
@@ -412,11 +448,13 @@ func NewDefaultClientConfig(mdstore MetadataStore, store storage.ClientImpl, opt
 		PeerMaxAttempts:                math.MaxUint64, // peers are never discarded.
 		handshakesTimeout:              4 * time.Second,
 		keepAliveTimeout:               10 * time.Second,
+		idleTimeout:                    5 * time.Minute,
+		endgameIdleTimeout:             250 * time.Millisecond,
 		UploadRateLimiter:              rate.NewLimiter(rate.Limit(128*bytesx.MiB), bytesx.MiB),
 		DownloadRateLimiter:            rate.NewLimiter(rate.Limit(256*bytesx.MiB), bytesx.MiB),
-		dialRateLimiter:                rate.NewLimiter(rate.Limit(32), 128),
 		acceptRateLimiter:              rate.NewLimiter(rate.Limit(runtime.NumCPU()), runtime.NumCPU()),
 		dialPoolSize:                   uint16(runtime.NumCPU()),
+		webseedLimit:                   8,
 		dialer:                         &net.Dialer{Timeout: 15 * time.Second},
 		HeaderObfuscationPolicy: HeaderObfuscationPolicy{
 			Preferred: false,
@@ -432,17 +470,11 @@ func NewDefaultClientConfig(mdstore MetadataStore, store storage.ClientImpl, opt
 		Handshaker: connections.NewHandshaker(
 			connections.AutoFirewall(),
 		),
-		extensions: map[pp.ExtensionName]pp.ExtensionNumber{
-			pp.ExtensionNameMetadata: pp.MetadataExtendedID,
-			pp.ExtensionNamePex:      pp.PEXExtendedID,
+		extensions: map[pp.ExtensionName]pp.Extension{
+			pp.ExtensionNameMetadata: {ID: pp.MetadataExtendedID, Private: true},
+			pp.ExtensionNamePex:      {ID: pp.PEXExtendedID},
 		},
-	}
-
-	for _, opt := range options {
-		opt(cc)
-	}
-
-	return cc
+	}, langx.Compose(options...), OptionDefaultDHT))
 }
 
 // HeaderObfuscationPolicy ...

@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -185,7 +186,8 @@ type connection struct {
 
 	upload        *asyncx.Semaphore // used to wake up the connection.reader
 	request       *asyncx.Semaphore // used to wake up the connection.writer
-	needsresponse atomic.Bool       // used to track when responses need to be sent that might be missed by the respond condition.
+	needsresponse atomic.Bool       // used to track when responses need to be sent that might be missed by the respond condition. resolved by the writer.
+	needsupload   atomic.Bool       // used to track when peer requests arrived that might be missed by the upload condition. resolved by the reader.
 	chunkwakefreq atomic.Uint32
 }
 
@@ -435,7 +437,7 @@ func (t messageWriter) Deprecated() func(pp.Message) bool {
 }
 
 func (cn *connection) updateRequests() {
-	if !cn.needsresponse.Swap(true) {
+	if !cn.needsupload.Swap(true) {
 		cn.upload.Signal()
 	}
 }
@@ -512,6 +514,12 @@ func (cn *connection) peerSentBitfield(bf []bool) error {
 		cn.claimed.AddRange(min, max)
 		cn._mu.Unlock()
 	}
+
+	// many clients send a bitfield with every piece set instead of have all, they are the same.
+	if pieces := int(cn.t.chunks.pieces); cn.t.haveInfo() && pieces > 0 && len(bf) >= pieces && !slices.Contains(bf[:pieces], false) {
+		cn.peerSentHaveAll.Store(true)
+	}
+
 	cn.peerPiecesChanged()
 	return nil
 }
@@ -536,7 +544,7 @@ func (cn *connection) peerSentHaveNone() error {
 func (cn *connection) extensionEnabled(id pp.ExtensionName) bool {
 	cn._mu.RLock()
 	defer cn._mu.RUnlock()
-	return cn.PeerExtensionIDs[id] != 0 && cn.cfg.extensions[id] != 0
+	return cn.PeerExtensionIDs[id] != 0 && cn.cfg.extensions[id].ID != 0
 }
 
 func (cn *connection) extension(id pp.ExtensionName) pp.ExtensionNumber {
@@ -724,7 +732,7 @@ func (cn *connection) ReadOne(ctx context.Context, decoder *pp.Decoder, ws *writ
 	cn.lastMessageReceived.Store(new(time.Now()))
 
 	if msg.Keepalive {
-		dc := cn.t.chunks.Read(copDebugSnapshot)
+		dc := cn.t.chunks.Read(rcoptDebugSnapshot)
 		cn.cfg.debug().Printf("(%d) c(%p) id(%s) seed(%t) remote(%s) claimed(%d) - RECEIVED KEEPALIVE - missing(%d) - failed(%d) - outstanding(%d) - unverified(%d) - completed(%d)\n", os.Getpid(), cn, cn.t.md.ID, cn.cfg.Seed, cn.conn.RemoteAddr(), cn.claimed.GetCardinality(), dc.missing, dc.failed, dc.outstanding, dc.unverified, dc.completed)
 		return
 	}
@@ -743,6 +751,21 @@ func (cn *connection) ReadOne(ctx context.Context, decoder *pp.Decoder, ws *writ
 	case pp.Choke:
 		ws.mutate(func(ws *writerstate) {
 			ws.PeerChoked = true
+
+			// with the fast extension a choke does not discard the peer's queued requests (BEP 6),
+			// it answers each with the chunk or a reject. releasing them here hands the chunks to other
+			// connections while the choking peer still delivers its copy, which is wasted.
+			// the reject handler and the reaper release whatever the peer never serves.
+			if cn.supported(pp.ExtensionBitFast) {
+				if n := len(ws.requests); n > 0 {
+					cn.cfg.debug().Printf("c(%p) seed(%t) peer choked us, keeping %d outstanding requests for the peer to serve or reject\n", cn, cn.t.seeding(), n)
+				}
+				return
+			}
+
+			if n := len(ws.requests); n > 0 {
+				cn.cfg.debug().Printf("c(%p) seed(%t) peer choked us, releasing %d outstanding requests\n", cn, cn.t.seeding(), n)
+			}
 			ws.deleteAllRequestsLocked()
 		})
 		// We can then reset our interest.
@@ -831,7 +854,9 @@ func (cn *connection) ReadOne(ctx context.Context, decoder *pp.Decoder, ws *writ
 		cn.chunksRejected.Add(1)
 		// the peer will never serve this request, hand the chunk back to the pool. merely forgetting the
 		// request leaves the chunk inflight forever, only missing chunks are requested outside of endgame.
-		ws.mutate(func(ws *writerstate) { ws.releaseRequestLocked(req) })
+		var tracked bool
+		ws.mutate(func(ws *writerstate) { tracked = ws.releaseRequestLocked(req) })
+		cn.cfg.debug().Printf("c(%p) seed(%t) peer rejected request %s tracked(%t) endgame(%t)\n", cn, cn.t.seeding(), req, tracked, cn.t.chunks.Read(rcoptEndgame))
 		return msg, nil
 	case pp.AllowedFast:
 		min, max := cn.t.chunks.Range(uint64(msg.Index))
@@ -928,6 +953,11 @@ func (cn *connection) onReadExtendedMsg(id pp.ExtensionNumber, payload []byte, w
 			return nil
 		}
 
+		// BEP 27, private torrents only find peers through their trackers.
+		if cn.t.private() {
+			return nil
+		}
+
 		var pexMsg pp.PexMsg
 		err := bencode.Unmarshal(payload, &pexMsg)
 		if err != nil {
@@ -957,13 +987,11 @@ func (t *torrent) gotMetadataExtensionMsg(payload []byte, c *connection, ws *wri
 	switch d.Type {
 	case pp.RequestMetadataExtensionMsgType:
 		// log.Printf("c(%p) seed(%t) SENDING METADATA %s\n", c, t.seeding(), spew.Sdump(d))
-		if !t.haveMetadataPiece(d.Index) {
-			ws.Post(t.newMetadataExtensionMessage(c, pp.RejectMetadataExtensionMsgType, d.Index, nil))
+		if !t.metadata.Has(d.Index) {
+			ws.Post(t.newMetadataExtensionMessage(c, pp.RejectMetadataExtensionMsgType, d.Index))
 			return nil
 		}
-		start := 16 * bytesx.KiB * d.Index
-		end := start + t.metadataPieceSize(d.Index)
-		ws.Post(t.newMetadataExtensionMessage(c, pp.DataMetadataExtensionMsgType, d.Index, t.metadataBytes[start:end]))
+		ws.Post(t.newMetadataExtensionMessage(c, pp.DataMetadataExtensionMsgType, d.Index))
 		return nil
 	case pp.DataMetadataExtensionMsgType:
 		// log.Printf("c(%p) seed(%t) RECEIVED METADATA %s\n", c, t.seeding(), spew.Sdump(d))
@@ -1062,7 +1090,16 @@ func (cn *connection) peerHasWantedPieces() bool {
 func (cn *connection) setTorrent(t *torrent) {
 	if cn.t != nil {
 		cn.cfg.errors().Println("BUG: connection already associated with a torrent")
-		go cn.Close()
+
+		qctx, done := context.WithTimeout(context.Background(), time.Second)
+		defer done()
+
+		if err := t.tasks.MaybeRun(qctx, func(context.Context) error {
+			cn.Close()
+			return nil
+		}); err != nil {
+			cn.cfg.errors().Println("failed to queue close of the connection", err)
+		}
 	}
 	cn.t = t
 
@@ -1093,7 +1130,28 @@ func (cn *connection) pexPeerFlags() pp.PexPeerFlags {
 	return f
 }
 
+// extensions the connection advertises in its extended handshake. BEP 27, private torrents only
+// advertise the extensions marked as allowed on private torrents.
+func (cn *connection) localExtensions() map[pp.ExtensionName]pp.ExtensionNumber {
+	private := cn.t.private()
+
+	m := make(map[pp.ExtensionName]pp.ExtensionNumber, len(cn.cfg.extensions))
+	for name, ext := range cn.cfg.extensions {
+		if private && !ext.Private {
+			continue
+		}
+		m[name] = ext.ID
+	}
+
+	return m
+}
+
 func (cn *connection) sendInitialPEX(ws *writerstate) {
+	// BEP 27, sharing a private torrent's peers leaks them outside of the tracker.
+	if cn.t.private() {
+		return
+	}
+
 	if !cn.extensionEnabled(pp.ExtensionNamePex) {
 		// peer did not advertise support for the PEX extension
 		cn.cfg.debug().Printf("pex not supported peer extension enabled(%t) local extension enabled(%t)", cn.extension(pp.ExtensionNamePex) != 0, cn.cfg.extension(pp.ExtensionNamePex) != 0)

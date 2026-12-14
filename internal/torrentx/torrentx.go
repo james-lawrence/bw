@@ -7,22 +7,22 @@ import (
 )
 
 // NewMultibind bind each socket to the torrent client.
-func NewMultibind(binds ...torrent.Binder) Multibind {
+func NewMultibind(binds ...torrent.Bindable) Multibind {
 	return Multibind(binds)
 }
 
 // Multibind each binder to a torrent client.
-type Multibind []torrent.Binder
+type Multibind []torrent.Bindable
 
 // Bind ...
-func (t Multibind) Bind(cl *torrent.Client, err error) (*torrent.Client, error) {
+func (t Multibind) Bind(cl torrent.Binder) error {
 	for _, b := range t {
-		if cl, err = b.Bind(cl, err); err != nil {
-			return cl, err
+		if err := b.Bind(cl); err != nil {
+			return err
 		}
 	}
 
-	return cl, nil
+	return nil
 }
 
 // Close each binder.

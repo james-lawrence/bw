@@ -94,7 +94,7 @@ github.com/ProtonMail/go-crypto/openpgp/s2k
 github.com/ProtonMail/go-crypto/openpgp/slhdsa
 github.com/ProtonMail/go-crypto/openpgp/x25519
 github.com/ProtonMail/go-crypto/openpgp/x448
-# github.com/RoaringBitmap/roaring/v2 v2.30.0
+# github.com/RoaringBitmap/roaring/v2 v2.33.3
 ## explicit; go 1.24.0
 github.com/RoaringBitmap/roaring/v2
 github.com/RoaringBitmap/roaring/v2/internal
@@ -114,22 +114,17 @@ github.com/alecthomas/template/parse
 # github.com/alecthomas/units v0.0.0-20240927000941-0f3dac36c52b
 ## explicit; go 1.15
 github.com/alecthomas/units
-# github.com/anacrolix/envpprof v1.3.0
-## explicit; go 1.12
-# github.com/anacrolix/generics v0.2.0
-## explicit; go 1.18
+# github.com/anacrolix/generics v0.3.0
+## explicit; go 1.21
 github.com/anacrolix/generics
 # github.com/anacrolix/missinggo v1.3.0
 ## explicit; go 1.16
 github.com/anacrolix/missinggo/pproffd
 github.com/anacrolix/missinggo/pubsub
 github.com/anacrolix/missinggo/slices
-# github.com/anacrolix/multiless v0.4.0
-## explicit; go 1.18
+# github.com/anacrolix/multiless v0.5.0
+## explicit; go 1.21
 github.com/anacrolix/multiless
-# github.com/anacrolix/stm v0.6.0
-## explicit; go 1.25
-github.com/anacrolix/stm
 # github.com/armon/go-metrics v0.4.1
 ## explicit; go 1.12
 github.com/armon/go-metrics
@@ -297,9 +292,6 @@ github.com/aws/smithy-go/tracing
 github.com/aws/smithy-go/transport/http
 github.com/aws/smithy-go/transport/http/internal/io
 github.com/aws/smithy-go/waiter
-# github.com/benbjohnson/immutable v0.4.3
-## explicit; go 1.18
-github.com/benbjohnson/immutable
 # github.com/bits-and-blooms/bitset v1.30.0
 ## explicit; go 1.16
 github.com/bits-and-blooms/bitset
@@ -744,7 +736,7 @@ github.com/james-lawrence/genieql/internal/userx
 github.com/james-lawrence/genieql/internal/wasidialect
 github.com/james-lawrence/genieql/internal/wasix/ffierrors
 github.com/james-lawrence/genieql/internal/wasix/ffiguest
-# github.com/james-lawrence/torrent v0.0.0-20261123033726-cfb79656479d
+# github.com/james-lawrence/torrent v0.0.0-20261211160008-edac57d33a78
 ## explicit; go 1.27.0
 github.com/james-lawrence/torrent
 github.com/james-lawrence/torrent/bencode
@@ -756,13 +748,10 @@ github.com/james-lawrence/torrent/connections
 github.com/james-lawrence/torrent/cstate
 github.com/james-lawrence/torrent/dht
 github.com/james-lawrence/torrent/dht/bep44
-github.com/james-lawrence/torrent/dht/containers
 github.com/james-lawrence/torrent/dht/int160
-github.com/james-lawrence/torrent/dht/k-nearest-nodes
 github.com/james-lawrence/torrent/dht/krpc
 github.com/james-lawrence/torrent/dht/peer-store
 github.com/james-lawrence/torrent/dht/transactions
-github.com/james-lawrence/torrent/dht/traversal
 github.com/james-lawrence/torrent/dht/traversal2
 github.com/james-lawrence/torrent/dht/types
 github.com/james-lawrence/torrent/internal/asynccompute
@@ -784,7 +773,6 @@ github.com/james-lawrence/torrent/internal/netx
 github.com/james-lawrence/torrent/internal/rendezvous
 github.com/james-lawrence/torrent/internal/slicesx
 github.com/james-lawrence/torrent/internal/slogx
-github.com/james-lawrence/torrent/internal/stmutil
 github.com/james-lawrence/torrent/internal/timex
 github.com/james-lawrence/torrent/internal/userx
 github.com/james-lawrence/torrent/internal/uuidx
@@ -989,7 +977,7 @@ go.uber.org/multierr
 # go.yaml.in/yaml/v3 v3.0.6
 ## explicit; go 1.16
 go.yaml.in/yaml/v3
-# golang.org/x/crypto v0.59.0
+# golang.org/x/crypto v0.61.0
 ## explicit; go 1.26.0
 golang.org/x/crypto/argon2
 golang.org/x/crypto/blake2b
@@ -1010,16 +998,16 @@ golang.org/x/crypto/ssh
 golang.org/x/crypto/ssh/agent
 golang.org/x/crypto/ssh/internal/bcrypt_pbkdf
 golang.org/x/crypto/ssh/knownhosts
-# golang.org/x/exp v0.0.0-20261121134650-e1094eeca1b5
+# golang.org/x/exp v0.0.0-20261211212107-2c960c75c82f
 ## explicit; go 1.26.0
 golang.org/x/exp/constraints
-# golang.org/x/mod v0.43.0
+# golang.org/x/mod v0.44.0
 ## explicit; go 1.26.0
 golang.org/x/mod/internal/lazyregexp
 golang.org/x/mod/modfile
 golang.org/x/mod/module
 golang.org/x/mod/semver
-# golang.org/x/net v0.63.0
+# golang.org/x/net v0.65.0
 ## explicit; go 1.26.0
 golang.org/x/net/bpf
 golang.org/x/net/context
@@ -1055,7 +1043,7 @@ golang.org/x/oauth2/jwt
 ## explicit; go 1.26.0
 golang.org/x/sync/errgroup
 golang.org/x/sync/semaphore
-# golang.org/x/sys v0.50.0
+# golang.org/x/sys v0.51.0
 ## explicit; go 1.26.0
 golang.org/x/sys/cpu
 golang.org/x/sys/execabs
@@ -1063,10 +1051,10 @@ golang.org/x/sys/plan9
 golang.org/x/sys/unix
 golang.org/x/sys/windows
 golang.org/x/sys/windows/registry
-# golang.org/x/term v0.48.0
+# golang.org/x/term v0.49.0
 ## explicit; go 1.26.0
 golang.org/x/term
-# golang.org/x/text v0.44.0
+# golang.org/x/text v0.45.0
 ## explicit; go 1.26.0
 golang.org/x/text/cases
 golang.org/x/text/encoding
@@ -1089,7 +1077,7 @@ golang.org/x/text/width
 # golang.org/x/time v0.16.0
 ## explicit; go 1.26.0
 golang.org/x/time/rate
-# golang.org/x/tools v0.53.0
+# golang.org/x/tools v0.54.0
 ## explicit; go 1.26.0
 golang.org/x/tools/cover
 golang.org/x/tools/go/ast/astutil
@@ -1097,21 +1085,22 @@ golang.org/x/tools/go/ast/edge
 golang.org/x/tools/go/ast/inspector
 golang.org/x/tools/go/gcexportdata
 golang.org/x/tools/go/packages
-golang.org/x/tools/go/types/objectpath
 golang.org/x/tools/imports
 golang.org/x/tools/internal/event
 golang.org/x/tools/internal/event/core
 golang.org/x/tools/internal/event/keys
 golang.org/x/tools/internal/event/label
-golang.org/x/tools/internal/gcimporter
+golang.org/x/tools/internal/exportdata
 golang.org/x/tools/internal/gocommand
 golang.org/x/tools/internal/gopathwalk
 golang.org/x/tools/internal/imports
 golang.org/x/tools/internal/modindex
+golang.org/x/tools/internal/moreiters
 golang.org/x/tools/internal/moremaps
 golang.org/x/tools/internal/packagesinternal
 golang.org/x/tools/internal/pkgbits
 golang.org/x/tools/internal/stdlib
+golang.org/x/tools/internal/typeparams
 golang.org/x/tools/internal/typesinternal
 golang.org/x/tools/internal/versions
 # google.golang.org/api v0.307.0

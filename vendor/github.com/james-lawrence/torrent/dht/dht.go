@@ -28,7 +28,9 @@ func defaultQueryResendDelay() time.Duration {
 
 type transactionKey = transactions.Key
 
-type StartingNodesGetter func(ctx context.Context, dcache dnscacher) ([]Addr, error)
+// StartingNodesGetter returns the nodes to bootstrap from. nodes without an id are only used as
+// starting points for traversals, nodes with an id are also added to the routing table.
+type StartingNodesGetter func(ctx context.Context, dcache dnscacher) ([]*node, error)
 
 // PeerAnnounce is notified of the peers that announce to the server. peer is the address the announcing
 // peer can be reached on: the address the announce came from, with the port it announced (the port
@@ -107,18 +109,23 @@ func OptionBootstrapNodesFn(fn StartingNodesGetter) Option {
 }
 
 func OptionBootstrapGlobal(sc *Server) {
-	OptionBootstrapNodesFn(GlobalBootstrapAddrs)(sc)
+	OptionBootstrapNodesFn(GlobalBootstrapNodes)(sc)
 }
 
+// OptionBootstrapPeerFile bootstraps from the nodes saved in the file (see WriteNodesToFile). the nodes
+// keep their saved ids and are marked as good for a limited time (see NodeOptionRestored) so they
+// are not all pinged at once on startup. they are added to the routing table when the server first
+// needs starting nodes, see Server.TraversalStartingNodes.
 func OptionBootstrapPeerFile(path string) Option {
-	return OptionBootstrapNodesFn(func(ctx context.Context, dcache dnscacher) (res []Addr, err error) {
+	return OptionBootstrapNodesFn(func(ctx context.Context, dcache dnscacher) (res []*node, err error) {
 		ps, err := ReadNodesFromFile(path)
 		if err != nil {
 			return nil, err
 		}
 
+		now := time.Now()
 		for _, p := range ps {
-			res = append(res, NewAddr(p.Addr.AddrPort))
+			res = append(res, NodeFromKRPC(p, NodeOptionRestored(now)))
 		}
 
 		return res, nil
@@ -130,19 +137,31 @@ func OptionBootstrapNodesNone(sc *Server) {
 }
 
 func OptionBootstrapAddrPort(addrs ...netip.AddrPort) Option {
-	return OptionBootstrapNodesFn(func(ctx context.Context, dcache dnscacher) (res []Addr, err error) {
-		res = make([]Addr, 0, len(addrs))
+	return OptionBootstrapNodesFn(func(ctx context.Context, dcache dnscacher) (res []*node, err error) {
+		res = make([]*node, 0, len(addrs))
 		for _, p := range addrs {
-			res = append(res, NewAddr(p))
+			res = append(res, NodeFromAddr(NewAddr(p), krpc.ID{}))
 		}
 		return res, nil
 	})
 }
 
 func OptionBootstrapFixedAddrs(addrs ...Addr) Option {
-	return OptionBootstrapNodesFn(func(ctx context.Context, dcache dnscacher) (res []Addr, err error) {
-		return addrs, nil
+	return OptionBootstrapNodesFn(func(ctx context.Context, dcache dnscacher) (res []*node, err error) {
+		res = make([]*node, 0, len(addrs))
+		for _, a := range addrs {
+			res = append(res, NodeFromAddr(a, krpc.ID{}))
+		}
+		return res, nil
 	})
+}
+
+// OptionSelfWalkK sets how many of the closest nodes to our own id the self walk of each table
+// maintenance pass keeps. Defaults to 64.
+func OptionSelfWalkK(k int) Option {
+	return func(sc *Server) {
+		sc.selfWalkK = k
+	}
 }
 
 func OptionMuxer(m Muxer) Option {
@@ -178,11 +197,22 @@ func OptionQueryResendDelay(d time.Duration) Option {
 	}
 }
 
+// OptionRetryOn sets which failed writes do not use up one of the attempts of a send (see QueryInput.NumTries).
+// a write that fails with an error accepted by retry is tried again every resend delay until the context of the
+// send ends, ie. errors.Is(err, syscall.EAGAIN) for the limiter of first contacts of a paced socket.
+// by default every failed write is an attempt.
+func OptionRetryOn(retry func(error) bool) Option {
+	return func(s *Server) {
+		s.retryon = retry
+	}
+}
+
 func OptionNoop(sc *Server) {}
 
 // OptionPassive when true the server never serves a socket, it takes no part in the dht (no queries sent,
 // none answered) but retains its identity (see OptionNodeID), which clients use to tell their own connections
-// from those of their peers.
+// from those of their peers. it still resolves its public address (see resolvePassive) with the resolvers
+// that don't need the dht (upnp, nat-pmp), so clients know how peers see them.
 func OptionPassive(passive bool) Option {
 	return func(sc *Server) {
 		sc.passive = passive
@@ -235,10 +265,20 @@ var DefaultGlobalBootstrapHostPorts = []string{
 	"dht.libtorrent.org:25401",
 }
 
-// Returns the resolved addresses of the default global bootstrap nodes. Network is unused but was
+// Returns the resolved default global bootstrap nodes, they have no ids. Network is unused but was
 // historically passed by anacrolix/torrent.
-func GlobalBootstrapAddrs(ctx context.Context, dns dnscacher) ([]Addr, error) {
-	return ResolveHostPorts(ctx, dns, DefaultGlobalBootstrapHostPorts)
+func GlobalBootstrapNodes(ctx context.Context, dns dnscacher) (nodes []*node, err error) {
+	addrs, err := ResolveHostPorts(ctx, dns, DefaultGlobalBootstrapHostPorts)
+	if err != nil {
+		return nil, err
+	}
+
+	nodes = make([]*node, 0, len(addrs))
+	for _, a := range addrs {
+		nodes = append(nodes, NodeFromAddr(a, krpc.ID{}))
+	}
+
+	return nodes, nil
 }
 
 // Resolves host:port strings to dht.Addrs, using the dht DNS resolver cache. Suitable for use with

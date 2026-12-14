@@ -3,6 +3,7 @@ package roaring
 import (
 	"errors"
 	"fmt"
+	"math"
 	"math/bits"
 	"unsafe"
 )
@@ -193,7 +194,9 @@ func (bcmi *bitmapContainerManyIterator) nextMany(hs uint32, buf []uint32) int {
 					break
 				}
 				start := base + 1
-				n = fillLeastSignificant16bitsVector(bitmap[start:start+words], buf, n, hs|uint32(start)*64)
+				// words is capped so that 64 values per word fit in buf,
+				// which is what the unchecked decoder requires.
+				n = fillLeastSignificant16bitsVectorUnchecked(bitmap[start:start+words], buf, n, hs|uint32(start)*64)
 				base += words
 			}
 
@@ -204,6 +207,20 @@ func (bcmi *bitmapContainerManyIterator) nextMany(hs uint32, buf []uint32) int {
 				return n
 			}
 			bitset = bitmap[base]
+			continue
+		}
+		if decodeWithTrailingZeros {
+			if len(buf)-n >= 64 {
+				for bitset != 0 {
+					buf[n] = uint32((base*64)+bits.TrailingZeros64(bitset)) | hs
+					n++
+					bitset &= bitset - 1
+				}
+				continue
+			}
+			buf[n] = uint32((base*64)+bits.TrailingZeros64(bitset)) | hs
+			n++
+			bitset &= bitset - 1
 			continue
 		}
 		t := bitset & -bitset
@@ -232,6 +249,20 @@ func (bcmi *bitmapContainerManyIterator) nextMany64(hs uint64, buf []uint64) int
 				return n
 			}
 			bitset = bcmi.ptr.bitmap[base]
+			continue
+		}
+		if decodeWithTrailingZeros {
+			if len(buf)-n >= 64 {
+				for bitset != 0 {
+					buf[n] = uint64((base*64)+bits.TrailingZeros64(bitset)) | hs
+					n++
+					bitset &= bitset - 1
+				}
+				continue
+			}
+			buf[n] = uint64((base*64)+bits.TrailingZeros64(bitset)) | hs
+			n++
+			bitset &= bitset - 1
 			continue
 		}
 		t := bitset & -bitset
@@ -320,7 +351,9 @@ const bitmapContainerVectorFillMinCardinality = 4096
 
 func (bc *bitmapContainer) fillLeastSignificant16bits(x []uint32, i int, mask uint32) int {
 	if useVectorFill && bc.cardinality >= bitmapContainerVectorFillMinCardinality {
-		return fillLeastSignificant16bitsVector(bc.bitmap, x, i, mask)
+		if n := fillLeastSignificant16bitsVector(bc.bitmap, x, i, mask); n >= 0 {
+			return n
+		}
 	}
 	return fillLeastSignificant16bitsScalar(bc.bitmap, x, i, mask)
 }
@@ -1142,12 +1175,15 @@ const bitmapContainerSkipMaxCardinality = 768
 // length is the container's cardinality.
 func (bc *bitmapContainer) fillArray(container []uint16) {
 	if useVectorFill {
+		var ok bool
 		if len(container) < bitmapContainerSkipMaxCardinality {
-			fillArraySkipVector(bc.bitmap, container)
+			ok = fillArraySkipVector(bc.bitmap, container)
 		} else {
-			fillArrayVector(bc.bitmap, container)
+			ok = fillArrayVector(bc.bitmap, container)
 		}
-		return
+		if ok {
+			return
+		}
 	}
 	fillArrayScalar(bc.bitmap, container)
 }
@@ -1198,9 +1234,7 @@ func (bc *bitmapContainer) NextUnsetBit(i uint) int {
 	if x >= length {
 		return int(i)
 	}
-	w := bc.bitmap[x]
-	w = w >> (i % 64)
-	w = ^w
+	w := (^bc.bitmap[x]) >> (i % 64)
 	if w != 0 {
 		return int(i) + bits.TrailingZeros64(w)
 	}
@@ -1253,42 +1287,53 @@ func (bc *bitmapContainer) uPrevSetBit(i uint) int {
 	return -1
 }
 
-// reference the java implementation
-// https://github.com/RoaringBitmap/RoaringBitmap/blob/master/src/main/java/org/roaringbitmap/BitmapContainer.java#L875-L892
+// numberOfRuns counts run starts: set bits whose preceding bit is clear.
+// Blocks of 8 zero words are skipped: OR-ing 8 words is cheaper than
+// counting them and, unlike a per-word check, adds no unpredictable branch.
 func (bc *bitmapContainer) numberOfRuns() int {
+	return bc.numberOfRunsUpTo(math.MaxInt)
+}
+
+// numberOfRunsUpTo is numberOfRuns, but may stop counting and return
+// a partial count once it exceeds limit.
+func (bc *bitmapContainer) numberOfRunsUpTo(limit int) int {
 	if bc.cardinality == 0 {
 		return 0
 	}
 
-	var numRuns uint64
-	nextWord := bc.bitmap[0]
-
-	for i := 0; i < len(bc.bitmap)-1; i++ {
-		word := nextWord
-		nextWord = bc.bitmap[i+1]
-		numRuns += uint64(bits.OnesCount64((^word)&(word<<1))) + ((word >> 63) &^ nextWord)
+	numRuns := 0
+	var carry uint64 // highest bit of the previous word
+	for i := 0; i < len(bc.bitmap); i += 8 {
+		b := bc.bitmap[i : i+8 : i+8]
+		if b[0]|b[1]|b[2]|b[3]|b[4]|b[5]|b[6]|b[7] == 0 {
+			carry = 0
+			continue
+		}
+		for _, word := range b {
+			numRuns += bits.OnesCount64(word &^ (word<<1 | carry))
+			carry = word >> 63
+		}
+		if numRuns > limit {
+			return numRuns
+		}
 	}
-
-	word := nextWord
-	numRuns += uint64(bits.OnesCount64((^word) & (word << 1)))
-	if (word & 0x8000000000000000) != 0 {
-		numRuns++
-	}
-
-	return int(numRuns)
+	return numRuns
 }
 
 // convert to run or array *if needed*
 func (bc *bitmapContainer) toEfficientContainer() container {
-	numRuns := bc.numberOfRuns()
-
-	sizeAsRunContainer := runContainer16SerializedSizeInBytes(numRuns)
 	sizeAsBitmapContainer := bitmapContainerSizeInBytes()
 	card := bc.getCardinality()
 	sizeAsArrayContainer := arrayContainerSizeInBytes(card)
+	minSize := minOfInt(sizeAsBitmapContainer, sizeAsArrayContainer)
 
-	if sizeAsRunContainer < minOfInt(sizeAsBitmapContainer, sizeAsArrayContainer) {
-		return newRunContainer16FromBitmapContainer(bc)
+	// with more than minSize/perIntervalRc16Size runs a run container can't be
+	// smaller, so the exact count is not needed (dense bitmaps have many runs)
+	numRuns := bc.numberOfRunsUpTo(minSize / perIntervalRc16Size)
+	sizeAsRunContainer := runContainer16SerializedSizeInBytes(numRuns)
+
+	if numRuns <= maxRunsInRunContainer && sizeAsRunContainer < minSize {
+		return newRunContainer16FromBitmapContainerRuns(bc, numRuns)
 	}
 	if card <= arrayDefaultMaxSize {
 		return bc.toArrayContainer()
@@ -1366,10 +1411,20 @@ func (bc *bitmapContainer) addOffset(x uint16) (container, container) {
 
 	// Ensure proper nil interface.
 	if low == nil {
-		return nil, high
+		return nil, high.minimizeAfterShift()
 	}
 
-	return low, high
+	return low.minimizeAfterShift(), high.minimizeAfterShift()
+}
+
+// minimizeAfterShift converts a bitmap container produced by addOffset into
+// an array container when it holds too few values to be a valid bitmap
+// container.
+func (bc *bitmapContainer) minimizeAfterShift() container {
+	if bc.cardinality <= arrayDefaultMaxSize {
+		return bc.toArrayContainer()
+	}
+	return bc
 }
 
 // nextValue returns either the `target` if found or the next largest value.
@@ -1390,53 +1445,28 @@ func (bc *bitmapContainer) nextValue(target uint16) int {
 	return bc.NextSetBit(uint(target))
 }
 
-// nextAbsentValue returns the next absent value.
-// if the target is out of bounds a -1 is returned
+// nextAbsentValue returns the smallest absent value >= target.
+// The result is in 0..65535, or 1<<16 when every such value is present.
 func (bc *bitmapContainer) nextAbsentValue(target uint16) int {
-	if bc.cardinality == 0 {
-		return -1
+	x := uint(target >> 6)
+	length := uint(len(bc.bitmap))
+	if x >= length {
+		return 1 << 16
 	}
 
-	var (
-		x      = target >> 6
-		length = uint(len(bc.bitmap))
-	)
-	if uint(x) >= length {
-		return -1
-	}
-	w := bc.bitmap[x]
-	w = w >> uint(target%64)
-	if w == 0 {
-		return int(target)
+	w := (^bc.bitmap[x]) >> uint(target%64)
+	if w != 0 {
+		return int(target) + bits.TrailingZeros64(w)
 	}
 
-	// Check if all 1's
-	// if statement - we skip the if we have all ones [1,1,1,1...1]
-	if ^w != 0 {
-
-		if bits.TrailingZeros64(w) > 0 {
-			// we have something like [X,Y,Z, 0,0,0]. This means the target bit is zero
-			return int(target)
-		}
-
-		// other wise something like [X,Y,0,1,1,1..1], where x and y can be either 1 or 0.
-
-		trailing := bits.TrailingZeros64(^w)
-		return int(target) + trailing
-
-	}
 	x++
-	for ; uint(x) < length; x++ {
-		if bc.bitmap[x] == 0 {
-			return int(x * 64)
+	for ; x < length; x++ {
+		if inv := ^bc.bitmap[x]; inv != 0 {
+			return int(x*64) + bits.TrailingZeros64(inv)
 		}
-		if ^bc.bitmap[x] != 0 {
-			trailing := bits.TrailingZeros64(^bc.bitmap[x])
-			return int(x*64) + trailing
-		}
-
 	}
-	return -1
+
+	return 1 << 16
 }
 
 // previousValue returns either the `target` if found or the previous largest value.
@@ -1458,64 +1488,26 @@ func (bc *bitmapContainer) previousValue(target uint16) int {
 	return bc.uPrevSetBit(uint(target))
 }
 
-// previousAbsentValue returns the next absent value.
+// previousAbsentValue returns the largest absent value <= target,
+// or -1 when every such value is present.
 func (bc *bitmapContainer) previousAbsentValue(target uint16) int {
-	if bc.cardinality == 0 {
+	x := int(target >> 6)
+	if x >= len(bc.bitmap) {
 		return -1
 	}
 
-	var (
-		x      = target >> 6
-		length = uint(len(bc.bitmap))
-	)
-	if uint(x) >= length {
-		return -1
-	}
-	w := bc.bitmap[x]
-	shifted := w >> uint(target%64)
-	if shifted == 0 {
-		return int(target)
+	// Shift left by 63-(target%64) so LeadingZeros ignores bits shifted in.
+	w := (^bc.bitmap[x]) << (63 - uint(target%64))
+	if w != 0 {
+		return int(target) - bits.LeadingZeros64(w)
 	}
 
-	// Check if all 1's
-	// if statement - we skip if we have all ones [1,1,1,1...1] as no value is absent
-	if ^shifted != 0 {
-
-		if bits.TrailingZeros64(shifted) > 0 {
-			// we have something like shifted=[X,Y,Z,..., 0,0,0]. This means the target bit is zero
-			return int(target)
+	for x--; x >= 0; x-- {
+		if inv := ^bc.bitmap[x]; inv != 0 {
+			return x*64 + 63 - bits.LeadingZeros64(inv)
 		}
-
-		// The rotate will rotate the target bit into the leading position.
-		// We know the target bit is not zero because of the TrailingZeros64 check above
-		// We then shift the target bit out of the way.
-		// Assume a structure like an original structure like [X,Y,Z,..., Target, A, B,C...]
-		// shifted will be [X,Y,Z...Target]
-		// shiftedRotated will be [A,B,C....]
-		// If LeadingZeros64 > 0 then A is zero, if not at least A is 1 return
-		// Else count the number of ones's until a 0
-		shiftedRotated := bits.RotateLeft64(w, int(64-uint(target%64))-1) << 1
-		leadingZeros := bits.LeadingZeros64(shiftedRotated)
-		if leadingZeros > 0 {
-			return int(target) - 1
-		}
-		leadingOnes := bits.LeadingZeros64(^shiftedRotated)
-		if leadingOnes > 0 {
-			return int(target) - leadingOnes - 1
-		}
-
 	}
-	x++
-	for ; uint(x) < length; x++ {
-		if bc.bitmap[x] == 0 {
-			return int(x * 64)
-		}
-		if ^bc.bitmap[x] != 0 {
-			trailing := bits.TrailingZeros64(^bc.bitmap[x])
-			return int(x*64) + trailing
-		}
 
-	}
 	return -1
 }
 

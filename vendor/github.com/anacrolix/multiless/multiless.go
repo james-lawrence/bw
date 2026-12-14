@@ -30,10 +30,7 @@ func (me Computation) LazySameLess(lazy func() (same, less bool)) Computation {
 		return me
 	}
 	same, less := lazy()
-	if !same {
-		me.less = less
-	}
-	return me
+	return me.EagerSameLess(same, less)
 }
 
 // Sorts so that false comes before true.
@@ -41,18 +38,22 @@ func (me Computation) Bool(l, r bool) Computation {
 	return me.EagerSameLess(l == r, r)
 }
 
+// Deprecated: Use [Computation.Compare] (requires Go 1.27).
 func (me Computation) Uint32(l, r uint32) Computation {
 	return me.EagerSameLess(l == r, l < r)
 }
 
+// Deprecated: Use [Computation.Compare] (requires Go 1.27).
 func (me Computation) Int64(l, r int64) Computation {
 	return me.EagerSameLess(l == r, l < r)
 }
 
+// Deprecated: Use [Computation.Compare] (requires Go 1.27).
 func (me Computation) Uint64(l, r uint64) Computation {
 	return me.EagerSameLess(l == r, l < r)
 }
 
+// Deprecated: Use [Computation.Compare] (requires Go 1.27).
 func (me Computation) Int(l, r int) Computation {
 	return me.EagerSameLess(l == r, l < r)
 }
@@ -61,10 +62,21 @@ func (me Computation) CmpInt64(i int64) Computation {
 	return me.EagerSameLess(i == 0, i < 0)
 }
 
-func (me Computation) Cmp(i int) Computation {
+// Then applies the sign of a three-way comparison result, such as from [cmp.Compare],
+// [bytes.Compare] or [time.Time.Compare], if the computation isn't decided yet: negative is less,
+// positive is greater, and zero leaves it undecided. It's named after Rust's [Ordering::then].
+//
+// [Ordering::then]: https://doc.rust-lang.org/std/cmp/enum.Ordering.html#method.then
+func (me Computation) Then(i int) Computation {
 	return me.EagerSameLess(i == 0, i < 0)
 }
 
+// Deprecated: Use [Computation.Then].
+func (me Computation) Cmp(i int) Computation {
+	return me.Then(i)
+}
+
+// Deprecated: Use [Computation.Compare] (requires Go 1.27).
 func (me Computation) Uintptr(l, r uintptr) Computation {
 	return me.EagerSameLess(l == r, l < r)
 }
@@ -89,6 +101,7 @@ func (me Computation) MustLess() bool {
 	return less
 }
 
+// Deprecated: Use [Computation.Compare] (requires Go 1.27).
 func (me Computation) Float64(l, r float64) Computation {
 	return me.EagerSameLess(l == r, l < r)
 }
@@ -121,9 +134,14 @@ func (me Computation) OrderingInt() int {
 	}
 }
 
-// Applies builtin ordering if necessary. Not a method on Computation because methods can't
-// introduce new type parameters.
+// Applies builtin ordering if necessary.
+//
+// Deprecated: Use [Computation.Compare] (requires Go 1.27).
 func EagerOrdered[T constraints.Ordered](start Computation, l, r T) Computation {
+	return eagerOrdered(start, l, r)
+}
+
+func eagerOrdered[T constraints.Ordered](start Computation, l, r T) Computation {
 	if start.ok {
 		return start
 	}

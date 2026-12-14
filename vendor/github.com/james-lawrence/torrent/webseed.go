@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -70,7 +71,7 @@ func newWebseedWorker(t *torrent, root string, cl *bep0019.Client) *webseedWorke
 		t:       t,
 		root:    root,
 		cl:      cl,
-		files:   webseedFileSpans(t.info),
+		files:   webseedFileSpans(t.info.Load()),
 		started: time.Now(),
 	}
 }
@@ -140,16 +141,13 @@ func (w *webseedWorker) run(ctx context.Context) {
 func (w *webseedWorker) step(ctx context.Context) error {
 	t := w.t
 
-	n := int(chunksPerPiece(t.info.PieceLength, t.chunks.clength))
+	n := int(chunksPerPiece(t.info.Load().PieceLength, t.chunks.clength))
 	if n <= 0 {
 		n = 1
 	}
 
 	available := t.chunks.fill(roaring.New(), uint64(t.chunks.cmaximum))
-	reqs, err := t.chunks.Pop(n, available)
-	if err != nil {
-		return err
-	}
+	reqs := t.chunks.Write(wcoptPop(n, wcoptPopRatio(1, available)))
 	if len(reqs) == 0 {
 		return empty{}
 	}
@@ -175,7 +173,7 @@ func (w *webseedWorker) step(ctx context.Context) error {
 // needed, and writes/verifies each chunk once the full range is retrieved.
 func (w *webseedWorker) fetchPiece(ctx context.Context, pid int, group []request) error {
 	t := w.t
-	info := t.info
+	info := t.info.Load()
 	pieceStart := int64(pid) * info.PieceLength
 
 	lo, hi := int64(-1), int64(-1)
@@ -240,20 +238,24 @@ func (w *webseedWorker) fetchPiece(ctx context.Context, pid int, group []request
 
 // webseedURLs returns the subset of Metadata.Webseeds this package supports:
 // HTTP(S) BEP19 mirrors. FTP webseeds (BEP19 also permits ftp://) are not
-// implemented.
-func webseedURLs(md Metadata) []string {
+// implemented. at most limit are returned, chosen at random so the load is spread
+// across the mirrors a torrent lists.
+func webseedURLs(md Metadata, limit int) []string {
 	urls := make([]string, 0, len(md.Webseeds))
 	for _, u := range md.Webseeds {
 		if strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://") {
 			urls = append(urls, u)
 		}
 	}
-	return urls
+
+	rand.Shuffle(len(urls), func(i, j int) { urls[i], urls[j] = urls[j], urls[i] })
+
+	return urls[:min(len(urls), limit)]
 }
 
 func (t *torrent) startWebseeds() {
-	urls := webseedURLs(t.md)
-	if len(urls) == 0 || t.info == nil {
+	urls := webseedURLs(t.Metadata(), int(t.cln.config.webseedLimit))
+	if len(urls) == 0 || t.info.Load() == nil {
 		return
 	}
 

@@ -3,7 +3,6 @@ package torrent
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"log"
 	"math/rand"
@@ -23,6 +22,7 @@ import (
 	"github.com/james-lawrence/torrent/internal/atomicx"
 	"github.com/james-lawrence/torrent/internal/backoffx"
 	"github.com/james-lawrence/torrent/internal/bitmapx"
+	"github.com/james-lawrence/torrent/internal/cryptox"
 	"github.com/james-lawrence/torrent/internal/errorsx"
 	"github.com/james-lawrence/torrent/internal/langx"
 	"github.com/james-lawrence/torrent/internal/netx"
@@ -124,13 +124,13 @@ func connexinit(ws *writerstate, n cstate.T) cstate.T {
 		// TODO: We can figure the port and address out specific to the socket
 		// used.
 		msg := btprotocol.ExtendedHandshakeMessage{
-			M:            cn.cfg.extensions,
+			M:            cn.localExtensions(),
 			V:            cn.cfg.extendedHandshakeClientVersion,
 			Reqq:         cn.cfg.maximumOutstandingRequests,
 			YourIp:       btprotocol.CompactIp(cn.remoteAddr.Addr().AsSlice()),
 			Encryption:   cn.cfg.HeaderObfuscationPolicy.Preferred || cn.cfg.HeaderObfuscationPolicy.Required,
 			Port:         int(dynamicport),
-			MetadataSize: cn.t.metadatalen(),
+			MetadataSize: cn.t.metadata.Len(),
 			Ipv4:         btprotocol.CompactIp(netx.IP4FromAddr(cn.connaddr.Addr())),
 			Ipv6:         netx.IP6FromAddr(cn.connaddr.Addr()),
 		}
@@ -156,7 +156,7 @@ func connexfast(ws *writerstate, n cstate.T) cstate.T {
 	return cstate.Fn(func(context.Context, *cstate.Shared) cstate.T {
 		defer cn.cfg.debug().Printf("c(%p) seed(%t) fast extension completed\n", cn, cn.t.seeding())
 		if !cn.supported(btprotocol.ExtensionBitFast) {
-			cn.sentHaves = cn.t.chunks.Read(copCompletedBitmap)
+			cn.sentHaves = cn.t.chunks.Read(rcoptCompletedBitmap)
 			if _, err := ws.PostBitfield(cn.sentHaves); err != nil {
 				return cstate.Failure(err)
 			}
@@ -191,8 +191,8 @@ func connexfast(ws *writerstate, n cstate.T) cstate.T {
 
 			return n
 		default:
-			cn.cfg.debug().Printf("c(%p) seed(%t) posting bitfield: r(%d) u(%d) c(%d) cmax(%d)\n", cn, cn.t.seeding(), readable, cn.t.chunks.Cardinality(cn.t.chunks.unverified), cn.t.chunks.Cardinality(cn.t.chunks.completed), cn.t.chunks.cmaximum)
-			cn.sentHaves = cn.t.chunks.Read(copCompletedBitmap)
+			cn.cfg.debug().Printf("c(%p) seed(%t) posting bitfield: r(%d) u(%d) c(%d) cmax(%d)\n", cn, cn.t.seeding(), readable, cn.t.chunks.Read(rcoptCardinality(cn.t.chunks.unverified)), cn.t.chunks.Read(rcoptCardinality(cn.t.chunks.completed)), cn.t.chunks.cmaximum)
+			cn.sentHaves = cn.t.chunks.Read(rcoptCompletedBitmap)
 			if _, err := ws.PostBitfield(cn.sentHaves); err != nil {
 				return cstate.Failure(err)
 			}
@@ -240,7 +240,11 @@ func newWriterState(cn *connection) *writerstate {
 		requests:           make(map[uint64]request, cn.cfg.maximumOutstandingRequests),
 		requested:          roaring.New(),
 		bufferLimit:        writebufferscapacity,
+		idletimeout:        cn.cfg.keepAliveTimeout,
+		priority:           bitmapx.RandomSubsetFromSource(bitmapx.Fill(cn.t.chunks.cmaximum), max(1, uint64(cn.t.chunks.cmaximum)/8), cryptox.NewChaCha8(cn.remoteAddr.String())),
 		nextReap:           timex.NegInf(),
+		lastactive:         time.Now(),
+		idlekeepalives:     2,
 		buffer:             bytes.NewBuffer(make([]byte, 0, writebufferscapacity)),
 		pool: sync.Pool{New: func() any {
 			return bytes.NewBuffer(make([]byte, 0, writebufferscapacity))
@@ -280,11 +284,15 @@ type writerstate struct {
 	*connection
 	bufferLimit         int
 	keepAliveTimeout    time.Duration
+	idletimeout         time.Duration   // the writer wakes up at least this often, shortened in endgame. owned by the writer goroutine.
+	priority            *roaring.Bitmap // chunks requested before the rest, a random subset seeded by the peer's address so connections prefer different chunks.
 	nextbitmap          time.Time
 	chokeduntil         time.Time
 	seed                bool
 	keepaliverequired   *atomic.Pointer[time.Time]
 	resyncbitfield      *atomic.Pointer[time.Time]
+	lastactive          time.Time // last time either party was interested in data, see connwriteridle. owned by the writer goroutine.
+	idlekeepalives      int       // keepalive intervals neither party may be interested for before the connection is closed.
 	requestablecheck    uint64
 	requestable         *roaring.Bitmap // represents the chunks we're currently allow to request.
 	lowrequestwatermark int
@@ -369,6 +377,38 @@ func (ws *writerstate) clearRequestsLocked(reqs ...request) (ok bool) {
 	return ok
 }
 
+// cancelOverlaps cancels our outstanding requests for chunks that have since arrived from another
+// connection. endgame hands the same chunk to several connections, without the cancel the slower
+// peers still send it and the data is wasted. overlaps only happen in endgame, otherwise nothing is fulfilled behind our back and this finds nothing.
+func (ws *writerstate) cancelOverlaps() {
+	// the idle timeout is only shortened once the torrent has entered endgame.
+	if ws.idletimeout != ws.cfg.endgameIdleTimeout || ws.requestsLen() == 0 {
+		return
+	}
+
+	requested := ws.view(func(ws *writerstate) *roaring.Bitmap { return ws.requested.Clone() })
+
+	var cancelled int
+	defer func() {
+		ws.cfg.debug().Printf("c(%p) seed(%t) cancelled %d overlapping requests of %d outstanding\n", ws.connection, ws.t.seeding(), cancelled, requested.GetCardinality())
+	}()
+
+	for _, r := range ws.t.chunks.Read(rcoptFullfilled(requested)) {
+		var cleared bool
+		ws.mutate(func(ws *writerstate) { cleared = ws.clearRequestsLocked(r) })
+		if !cleared {
+			continue
+		}
+
+		if _, err := ws.Post(btprotocol.MakeCancelMessage(r.Index, r.Begin, r.Length)); err != nil {
+			ws.cfg.debug().Printf("c(%p) failed to cancel request %s: %v\n", ws.connection, r, err)
+			return
+		}
+
+		cancelled++
+	}
+}
+
 // releaseRequestLocked returns the request back to the chunks pool. Caller
 // must hold ws.mu.
 func (ws *writerstate) releaseRequestLocked(r request) (ok bool) {
@@ -402,8 +442,16 @@ func (ws *writerstate) reapExpiredRequestsLocked() (reaped int) {
 		return 0
 	}
 
+	var oldest time.Duration
+	defer func() {
+		if reaped > 0 {
+			ws.cfg.debug().Printf("c(%p) seed(%t) reaped %d expired requests, oldest %s, %d still outstanding\n", ws.connection, ws.t.seeding(), reaped, oldest, len(ws.requests))
+		}
+	}()
+
 	for _, r := range ws.requests {
 		if deadline := r.Reserved.Add(ws.t.chunks.gracePeriod); deadline.Before(ts) {
+			oldest = max(oldest, ts.Sub(r.Reserved))
 			ws.releaseRequestLocked(r)
 			reaped++
 		} else if ws.nextReap.Before(deadline) {
@@ -517,8 +565,8 @@ func (ws *writerstate) requestPendingMetadata() {
 
 	// Request metadata pieces that we don't have in a random order.
 	var pending []int
-	for index := 0; index < cn.t.metadataPieceCount(); index++ {
-		if !cn.t.haveMetadataPiece(index) && !ws.requestedMetadataPiece(index) {
+	for index := 0; index < cn.t.metadata.Blocks(); index++ {
+		if !cn.t.metadata.Has(index) && !ws.requestedMetadataPiece(index) {
 			pending = append(pending, index)
 		}
 	}
@@ -634,12 +682,26 @@ func (t _connWriterClosed) Update(ctx context.Context, _ *cstate.Shared) (r csta
 
 	// delete requests that were requested beyond the timeout.
 	timedout := func(cn *connection, grace time.Duration) bool {
-		return ws.requestsLen() > 0 && cn.lastUsefulChunkReceived.Load().Add(grace).Before(time.Now()) && cn.t.chunks.Cardinality(cn.t.chunks.missing) > 0
+		return ws.requestsLen() > 0 && cn.lastUsefulChunkReceived.Load().Add(grace).Before(time.Now()) && cn.t.chunks.Read(rcoptCardinality(cn.t.chunks.missing)) > 0
 	}
 
 	if ws.closed.Load() {
 		return nil
 	}
+
+	// in endgame requests are fulfilled by other connections, wake up more often to cancel them.
+	// endgame is never left once entered, the completed pieces only grow.
+	if ws.idletimeout != ws.cfg.endgameIdleTimeout && ws.t.chunks.Read(rcoptEndgame) {
+		ws.idletimeout = ws.cfg.endgameIdleTimeout
+
+		// the priority chosen at startup covered every chunk, most of which are done by now.
+		// choose again from what remains so each connection starts on its own share of it.
+		remaining := ws.t.chunks.Read(rcoptRequestPool)
+		ws.priority = bitmapx.RandomSubsetFromSource(remaining, max(1, remaining.GetCardinality()/8), cryptox.NewChaCha8(ws.remoteAddr.String()))
+		ws.cfg.debug().Printf("c(%p) seed(%t) entered endgame, %d outstanding requests, priority %d of %d remaining chunks\n", ws.connection, ws.t.seeding(), ws.requestsLen(), ws.priority.GetCardinality(), remaining.GetCardinality())
+	}
+
+	ws.cancelOverlaps()
 
 	ws.mutate(func(ws *writerstate) { ws.reapExpiredRequestsLocked() })
 
@@ -669,7 +731,7 @@ func (t _connWriterClosed) Update(ctx context.Context, _ *cstate.Shared) (r csta
 		}
 
 		return cstate.Warning(
-			ws.Idler.Idle(t.next, 5*time.Second),
+			ws.Idler.Idle(t.next, ws.idletimeout),
 			errorsx.Errorf("c(%p) peer isnt sending chunks in a timely manner requests (%d > %d) last(%s)", ws, ws.requestsLen(), ws.PeerMaxRequests.Load(), time.Since(*ws.lastUsefulChunkReceived.Load())),
 		)
 	}
@@ -693,6 +755,18 @@ func (t _connWriterInterested) Update(ctx context.Context, _ *cstate.Shared) (r 
 	}
 
 	ws.SetInterested(false, messageWriter(ws.bufmsg).Deprecated())
+
+	if ws.seed == ws.cfg.Seed {
+		return t.next
+	}
+
+	// the torrent completed after this connection was created, which decided then that it was not seeding.
+	// everything is readable now, so the peer is served when we are configured to seed, and told about
+	// the pieces without waiting for the resync interval.
+	ws.seed = ws.cfg.Seed
+	ws.resyncbitfield.Store(new(time.Now()))
+	ws.t.chunks.cond.Broadcast()
+
 	return t.next
 }
 
@@ -721,7 +795,7 @@ func (t _connwriterRequests) determineInterest(msg messageWriter) *roaring.Bitma
 		return t.requestable
 	}
 
-	if snap := t.t.chunks.Read(copCompletedOutstandingDebugSnapshot); uint64(snap.completed) == t.t.chunks.pieces {
+	if snap := t.t.chunks.Read(rcoptCompletedOutstandingDebugSnapshot); uint64(snap.completed) == t.t.chunks.pieces {
 		t.cfg.debug().Printf("c(%p) seed(%t) disabling requestable - have all data m(%d) o(%d) c(%d) p(%d)\n", t.connection, t.seed, snap.completed, snap.outstanding, snap.completed, t.t.chunks.pieces)
 		t.refreshrequestable.Store(new(timex.Inf()))
 		t.requestable = roaring.New()
@@ -806,7 +880,6 @@ func (t _connwriterRequests) genrequests(available *roaring.Bitmap, msg messageW
 	const nowork = 100 * time.Millisecond
 
 	var (
-		err         error
 		reqs        []request
 		req         request
 		unavailable empty
@@ -841,8 +914,19 @@ func (t _connwriterRequests) genrequests(available *roaring.Bitmap, msg messageW
 	})
 
 	max := max(0, t.lowrequestwatermark-t.requestsLen())
-	if reqs, err = t.t.chunks.Pop(max, pending); errors.As(err, &unavailable) {
-		if len(reqs) == 0 && (unavailable.Missing > 0 || unavailable.Outstanding > 0 || unavailable.Failed > 0) {
+	// the selectors must not overlap, in endgame outstanding chunks are offered again
+	// and the rest would pick the priority chunks a second time.
+	reqs = t.t.chunks.Write(wcoptPop(max,
+		wcoptPopPriority(0.25, pending, t.priority),
+		wcoptPopRemainder(1, pending, t.priority),
+	))
+
+	if max > 0 && len(reqs) == 0 {
+		unavailable = t.t.chunks.Read(func(c *chunks) empty {
+			return empty{Outstanding: int(c.inflight.GetCardinality()), Missing: int(c.missing.GetCardinality()), Failed: int(c.failed.GetCardinality())}
+		})
+
+		if unavailable.Missing > 0 || unavailable.Outstanding > 0 || unavailable.Failed > 0 {
 			// mark out available set for refresh when we hit this state.
 			// this is because we remove chunks from our requestable set before we receive them.
 			// and when we run out of work and there is more things to request it means we missed some.
@@ -855,9 +939,6 @@ func (t _connwriterRequests) genrequests(available *roaring.Bitmap, msg messageW
 			t.cfg.debug().Printf("c(%p) seed(%t) available(%t) no work available - scheduled requestable update", t.connection, t.seed, !available.IsEmpty())
 			return
 		}
-	} else if err != nil {
-		t.cfg.errors().Printf("failed to request piece: %T - %v\n", err, err)
-		return
 	}
 
 	// t.cfg.debug().Printf("c(%p) seed(%t) avail(%d) filling buffer with requests low(%d) - max(%d) outstanding(%d) -> allowed(%d) actual %d", t.connection, t.seed, available.GetCardinality(), t.lowrequestwatermark, t.PeerMaxRequests, t.requestsLen(), max, len(reqs))
@@ -992,6 +1073,19 @@ func connwriteridle(ws *writerstate) cstate.T {
 	now := time.Now()
 	keepalive := now.Add(ws.keepAliveTimeout / 2)
 
+	// both sides have everything, neither can ever become interested.
+	if !ws.t.needData() && ws.peerSentHaveAll.Load() {
+		return cstate.Failure(errorsx.Errorf("c(%p) connection idle, both peers have everything", ws.connection))
+	}
+
+	// a connection where neither party wants anything has no reason to stay open, holding it keeps
+	// the torrent loaded. the grace allows for the interest messages of a new connection to arrive.
+	if ws.Interested || ws.PeerInterested.Load() {
+		ws.lastactive = now
+	} else if now.Sub(ws.lastactive) > time.Duration(ws.idlekeepalives)*ws.cfg.keepAliveTimeout {
+		return cstate.Failure(errorsx.Errorf("c(%p) connection idle for more than %d keepalives", ws.connection, ws.idlekeepalives))
+	}
+
 	if ws.needsresponse.CompareAndSwap(true, false) {
 		ws.cfg.debug().Printf("c(%p) seed(%t) skipping idle downloads(%t) %s - needs response\n", ws.connection, ws.t.seeding(), !ws.peerChoked(), ws.t.chunks)
 		return connwriteractive(ws)
@@ -1004,7 +1098,8 @@ func connwriteridle(ws *writerstate) cstate.T {
 		langx.Zero(ws.keepaliverequired.Load()),
 		langx.Zero(ws.refreshrequestable.Load()),
 	}
-	mind := time.Until(timex.Min(ts...))
+
+	mind := min(time.Until(timex.Min(ts...)), ws.idletimeout)
 
 	if mind <= 0 {
 		ws.cfg.debug().Printf("c(%p) seed(%t) skipping idle downloads(%t) %s - %s\n", ws.connection, ws.t.seeding(), !ws.peerChoked(), ws.t.chunks, mind)

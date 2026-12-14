@@ -314,23 +314,23 @@ func (ra *roaringArray) getContainer(x uint16) container {
 	return ra.containers[i]
 }
 
+func (ra *roaringArray) getContainerForContains(x uint16) container {
+	i := searchUint16(ra.keys, x)
+	if i < 0 {
+		return nil
+	}
+	return ra.containers[i]
+}
+
 func (ra *roaringArray) getContainerAtIndex(i int) container {
 	return ra.containers[i]
 }
 
 func (ra *roaringArray) getFastContainerAtIndex(i int, needsWriteable bool) container {
-	c := ra.getContainerAtIndex(i)
-	switch t := c.(type) {
-	case *arrayContainer:
-		c = t.toBitmapContainer()
-	case *runContainer16:
-		if !t.isFull() {
-			c = t.toBitmapContainer()
-		}
-	case *bitmapContainer:
-		if needsWriteable && ra.needCopyOnWrite[i] {
-			c = ra.containers[i].clone()
-		}
+	c := toBitmapContainer(ra.getContainerAtIndex(i))
+	if needsWriteable && ra.needCopyOnWrite[i] && c == ra.containers[i] {
+		// a bitmap container or a full run container is returned as is: copy it
+		c = c.clone()
 	}
 	return c
 }
@@ -343,6 +343,20 @@ func (ra *roaringArray) getUnionedWritableContainer(pos int, other container) co
 		return ra.getContainerAtIndex(pos).or(other)
 	}
 	return ra.getContainerAtIndex(pos).ior(other)
+}
+
+// getLazyUnionedWritableContainer computes the lazy in-place union used by
+// FastOr: the result may have an invalid cardinality until repairAfterLazy.
+func (ra *roaringArray) getLazyUnionedWritableContainer(pos int, other container) container {
+	c := ra.getWritableContainerAtIndex(pos)
+	// runContainer16.lazyIOR falls back to a slow ior path
+	// (O(N log R) per merged element); promote to bitmapContainer
+	// first, whose lazy union is O(1024) regardless of cardinality.
+	// See https://github.com/RoaringBitmap/roaring/issues/81.
+	if rc, ok := c.(*runContainer16); ok && !rc.isFull() {
+		c = rc.toBitmapContainer()
+	}
+	return c.lazyIOR(other)
 }
 
 func (ra *roaringArray) getWritableContainerAtIndex(i int) container {
@@ -402,11 +416,20 @@ func (ra *roaringArray) copyOrSourceContainerAt(other *roaringArray, index int, 
 	return other.containers[index].clone(), false
 }
 
-// mergeBulk finishes an in-place union (xor == false) or symmetric difference
-// (xor == true) once the receiver's structure must change and continuing in
-// place would shift the aligned suffix once per changed key -- quadratic when
-// many keys are interleaved. It merges the two suffixes forward into fresh
-// slices in a single pass instead.
+// mergeOp selects how mergeBulk combines a pair of aligned containers.
+type mergeOp uint8
+
+const (
+	mergeOr     mergeOp = iota // union, as in Bitmap.Or
+	mergeXor                   // symmetric difference, as in Bitmap.Xor
+	mergeLazyOr                // lazy union, as in FastOr; needs repairAfterLazy
+)
+
+// mergeBulk finishes an in-place union (mergeOr, mergeLazyOr) or symmetric
+// difference (mergeXor) once the receiver's structure must change and
+// continuing in place would shift the aligned suffix once per changed key --
+// quadratic when many keys are interleaved. It merges the two suffixes forward
+// into fresh slices in a single pass instead.
 //
 // The change that triggers it is a source-only key that must be inserted, or
 // (xor only) an aligned pair that cancelled to an empty container. dst is the
@@ -419,7 +442,7 @@ func (ra *roaringArray) copyOrSourceContainerAt(other *roaringArray, index int, 
 // Like every other roaringArray operation it assumes both arrays already hold
 // their keys in sorted order; that invariant is enforced at the load boundary
 // (Validate), not re-checked here.
-func (ra *roaringArray) mergeBulk(other *roaringArray, dst, left, right int, xor bool) {
+func (ra *roaringArray) mergeBulk(other *roaringArray, dst, left, right int, op mergeOp) {
 	length1 := ra.size()
 	length2 := other.size()
 	receiverLastKey := ra.keys[length1-1]
@@ -469,9 +492,12 @@ func (ra *roaringArray) mergeBulk(other *roaringArray, dst, left, right int, xor
 			// Union of two non-empty containers is never empty, so the
 			// isEmpty check only ever drops a container for xor.
 			var c container
-			if xor {
+			switch op {
+			case mergeXor:
 				c = ra.getWritableContainerAtIndex(left).ixor(other.containers[right])
-			} else {
+			case mergeLazyOr:
+				c = ra.getLazyUnionedWritableContainer(left, other.containers[right])
+			default:
 				c = ra.getUnionedWritableContainer(left, other.containers[right])
 			}
 			if !c.isEmpty() {
@@ -774,11 +800,15 @@ func (ra *roaringArray) readFrom(stream internal.ByteInput, cookieHeader ...byte
 			// run container
 			nr, err := stream.ReadUInt16()
 			if err != nil {
+				// leave the bitmap empty (and valid) rather than with nil containers
+				ra.resize(0)
 				return 0, fmt.Errorf("failed to read runtime container size: %s", err)
 			}
 
 			buf, err := stream.Next(int(nr) * 4)
 			if err != nil {
+				// leave the bitmap empty (and valid) rather than with nil containers
+				ra.resize(0)
 				return stream.GetReadBytes(), fmt.Errorf("failed to read runtime container content: %s", err)
 			}
 
@@ -791,6 +821,8 @@ func (ra *roaringArray) readFrom(stream internal.ByteInput, cookieHeader ...byte
 			// bitmap container
 			buf, err := stream.Next(arrayDefaultMaxSize * 2)
 			if err != nil {
+				// leave the bitmap empty (and valid) rather than with nil containers
+				ra.resize(0)
 				return stream.GetReadBytes(), fmt.Errorf("failed to read bitmap container: %s", err)
 			}
 
@@ -804,6 +836,8 @@ func (ra *roaringArray) readFrom(stream internal.ByteInput, cookieHeader ...byte
 			// array container
 			buf, err := stream.Next(card * 2)
 			if err != nil {
+				// leave the bitmap empty (and valid) rather than with nil containers
+				ra.resize(0)
 				return stream.GetReadBytes(), fmt.Errorf("failed to read array container: %s", err)
 			}
 

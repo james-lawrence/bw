@@ -18,12 +18,14 @@ import (
 	"time"
 
 	"github.com/james-lawrence/torrent/bencode"
+	"github.com/james-lawrence/torrent/internal/asynccompute"
 	"github.com/james-lawrence/torrent/internal/atomicx"
 	"github.com/james-lawrence/torrent/internal/errorsx"
 	"github.com/james-lawrence/torrent/internal/netx"
 	"github.com/james-lawrence/torrent/internal/slicesx"
 	"github.com/james-lawrence/torrent/iplist"
 	"github.com/james-lawrence/torrent/logonce"
+	"github.com/james-lawrence/torrent/sockets"
 	"golang.org/x/time/rate"
 
 	"github.com/james-lawrence/torrent/dht/bep44"
@@ -31,7 +33,7 @@ import (
 	"github.com/james-lawrence/torrent/dht/krpc"
 	peer_store "github.com/james-lawrence/torrent/dht/peer-store"
 	"github.com/james-lawrence/torrent/dht/transactions"
-	"github.com/james-lawrence/torrent/dht/traversal"
+	"github.com/james-lawrence/torrent/dht/traversal2"
 	"github.com/james-lawrence/torrent/dht/types"
 	"github.com/james-lawrence/torrent/internal/langx"
 )
@@ -62,15 +64,14 @@ type Server struct {
 	bindings    []*socketbinding
 	passive     bool // never serve sockets, see OptionPassive.
 
-	mu            sync.RWMutex
-	wg            sync.WaitGroup
-	transactions  transactions.Dispatcher[*transaction]
-	closed        chan struct{}
-	tokenServer   tokenServer // Manages tokens we issue to our queriers.
-	stats         ServerStats
-	announceto    []PeerAnnounce
-	dnscache      dnscacher
-	lastBootstrap time.Time
+	mu           sync.RWMutex
+	wg           sync.WaitGroup
+	transactions transactions.Dispatcher[*transaction]
+	closed       chan struct{}
+	tokenServer  tokenServer // Manages tokens we issue to our queriers.
+	stats        ServerStats
+	announceto   []PeerAnnounce
+	dnscache     dnscacher
 
 	resolvepublicaddr PublicAddrPort
 	computeBestAddr   func(net.Addr) netip.AddrPort
@@ -79,7 +80,10 @@ type Server struct {
 	// How long to wait before resending queries that haven't received a response. Defaults to 2s.
 	// After the last send, a query is aborted after this time.
 	queryResendDelay func() time.Duration
+	retryon          func(error) bool // see OptionRetryOn.
 	defaultWant      []krpc.Want
+	// How many of the closest nodes to our own id the self walk of each table maintenance pass keeps.
+	selfWalkK int
 
 	// used when there are no good nodes to use in the routing table. This might be called any
 	// time when there are no nodes, including during bootstrap if one is performed. Typically it
@@ -92,12 +96,15 @@ type Server struct {
 	blocklist iplist.Ranger
 	peers     peer_store.Interface
 	// BEP-44: Storing arbitrary data in the DHT.
-	store       bep44.Store
-	log         logging
-	debug       logging
-	sendLimiter *rate.Limiter
+	store bep44.Store
+	log   logging
+	debug logging
 
 	mux Muxer
+
+	// bounded pool for short background work (pings, announce hooks), prevents a burst of questionable nodes or
+	// inbound announces from spawning a goroutine each.
+	tasks *asynccompute.Pool[func(context.Context) error]
 }
 
 func (s *Server) numGoodNodes() (num int) {
@@ -205,13 +212,17 @@ func NewServer(k int, options ...Option) (s *Server, err error) {
 		closed:            make(chan struct{}),
 		resolvepublicaddr: PublicAddrPortFromPacketConn,
 		computeBestAddr:   netx.ComputeBestAddr,
-		sendLimiter:       DefaultSendLimiter,
 		mux:               DefaultMuxer(),
 		queryResendDelay:  defaultQueryResendDelay,
 		defaultWant:       []krpc.Want{krpc.WantNodes, krpc.WantNodes6},
+		selfWalkK:         64, // v1's bootstrap value.
 		log:               discard{},
 		debug:             discard{},
 		hookQuery:         func(source netip.AddrPort, query *krpc.Msg) (propagate bool) { return true },
+		tasks: asynccompute.New(
+			func(ctx context.Context, w func(context.Context) error) error { return w(ctx) },
+			asynccompute.Backlog[func(context.Context) error](128),
+		),
 	}, options...))
 
 	if _, err = rand.Read(s.tokenServer.secret); err != nil {
@@ -254,15 +265,9 @@ func (s *Server) ServeBinding(ctx context.Context, pc net.PacketConn, bestaddr n
 }
 
 func (s *Server) serveBinding(ctx context.Context, pc net.PacketConn, bestaddr netip.AddrPort, dedup bool) (Binding, error) {
-	if s.passive {
-		return nil, errorsx.New("passive dht server cannot serve sockets")
-	}
-
 	_dedup := func(pc net.PacketConn) (*socketbinding, bool) {
-		incoming := errorsx.Zero(netx.AddrPort(pc.LocalAddr()))
 		return slicesx.Find(func(b *socketbinding) bool {
-			current := errorsx.Zero(netx.AddrPort(b.pc.LocalAddr()))
-			return current.Addr().Compare(incoming.Addr()) == 0
+			return samesocket(b.pc, pc)
 		}, s.bindings...)
 	}
 
@@ -273,6 +278,8 @@ func (s *Server) serveBinding(ctx context.Context, pc net.PacketConn, bestaddr n
 		dynamicaddr: atomicx.Pointer(bestaddr),
 		table:       newTable(s.k),
 		log:         s.log,
+		retryon:     s.retryon,
+		passive:     s.passive,
 	}
 
 	if dedup {
@@ -327,6 +334,16 @@ func (s *Server) serveBinding(ctx context.Context, pc net.PacketConn, bestaddr n
 			updateaddr(fixed, detected)
 		}
 	})
+	// a passive server only resolves its public address, it never reads the socket (answering queries)
+	// and never sends queries over it (see socketbinding.SendToNode).
+	if s.passive {
+		s.wg.Go(func() {
+			<-s.closed
+			done(nil)
+		})
+		return b, nil
+	}
+
 	s.wg.Go(func() {
 		done(s.serveUntilClosed(ctx, b))
 	})
@@ -334,9 +351,44 @@ func (s *Server) serveBinding(ctx context.Context, pc net.PacketConn, bestaddr n
 	return b, nil
 }
 
+// Bind the socket to the server. only packet sockets are served, others are ignored.
+func (s *Server) Bind(sock sockets.Socket) error {
+	pc, ok := sock.(net.PacketConn)
+	if !ok {
+		return nil
+	}
+
+	return s.Serve(context.Background(), pc)
+}
+
+// samesocket returns true when both sockets are bound to the same ip and port.
+func samesocket(a, b net.PacketConn) bool {
+	ap, err := netx.AddrPort(a.LocalAddr())
+	if err != nil {
+		return false
+	}
+
+	bp, err := netx.AddrPort(b.LocalAddr())
+	if err != nil {
+		return false
+	}
+
+	return ap == bp
+}
+
+// serving returns true if the socket is already bound to the server.
+func (s *Server) serving(pc net.PacketConn) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	return slices.ContainsFunc(s.bindings, func(b *socketbinding) bool {
+		return samesocket(b.pc, pc)
+	})
+}
+
+// Serve the packet socket, serving a socket that is already bound is a noop.
 func (s *Server) Serve(ctx context.Context, pc net.PacketConn) error {
-	// a passive server ignores sockets, it only provides an identity.
-	if s.passive {
+	if s.serving(pc) {
 		return nil
 	}
 
@@ -496,11 +548,13 @@ func (s *Server) processPacket(ctx context.Context, binding *socketbinding, b []
 	// s.logger().Printf("received response for transaction %q from %v\n", d.T, addr)
 	go t.handleResponse(b, d)
 
-	_ = binding.updateNode(addr, d.SenderID(), !d.ReadOnly, func(n *node) {
-		n.lastGotResponse = time.Now()
-		n.failedLastQuestionablePing = false
-		n.numReceivesFrom++
-	})
+	if id := d.SenderID(); id != nil {
+		_ = binding.updateNode(NodeFromAddr(addr, *id), !d.ReadOnly, func(n *node) {
+			n.lastGotResponse = time.Now()
+			n.failedLastQuestionablePing = false
+			n.numReceivesFrom++
+		})
+	}
 }
 
 func (s *Server) serve(ctx context.Context, binding *socketbinding) error {
@@ -550,23 +604,31 @@ func (s *Server) ipBlocked(ip net.IP) (blocked bool) {
 }
 
 // Adds directly to the node table.
-func (s *Server) AddNode(nis ...krpc.NodeInfo) error {
-	addnode := func(n krpc.NodeInfo) error {
-		addr := NewAddr(n.Addr.AddrPort)
-		b := s.Binding(n.Addr.AddrPort)
+func (s *Server) AddNode(nodes ...*node) error {
+	addnode := func(n *node) error {
+		b := s.Binding(n.Addr.AddrPort())
 		if b == nil {
 			return nil
 		}
-		return b.updateNode(addr, &n.ID, true, func(*node) {})
+		return b.updateNode(n, true, func(*node) {})
 	}
 
-	for _, ni := range nis {
-		if id := int160.FromByteArray(ni.ID); id.IsZero() {
-			go s.Ping(ni.Addr.AddrPort)
+	for _, n := range nodes {
+		if n.Id.IsZero() {
+			// the task pool is closed along with the server.
+			if s.isClosed() {
+				return nil
+			}
+
+			errorsx.Log(s.tasks.Run(context.Background(), func(ctx context.Context) error {
+				ctx, done := context.WithTimeout(ctx, 30*time.Second)
+				defer done()
+				return s.PingQueryInput(ctx, n.Addr.AddrPort(), QueryInput{}).Err
+			}))
 			continue
 		}
 
-		if err := addnode(ni); err != nil {
+		if err := addnode(n); err != nil {
 			return err
 		}
 	}
@@ -649,10 +711,12 @@ func (s *Server) handleQuery(ctx context.Context, binding *socketbinding, source
 		fn      Handler
 	)
 
-	_ = binding.updateNode(source, m.SenderID(), !m.ReadOnly, func(n *node) {
-		n.lastGotQuery = time.Now()
-		n.numReceivesFrom++
-	})
+	if id := m.SenderID(); id != nil {
+		_ = binding.updateNode(NodeFromAddr(source, *id), !m.ReadOnly, func(n *node) {
+			n.lastGotQuery = time.Now()
+			n.numReceivesFrom++
+		})
+	}
 
 	propagate := s.hookQuery(source.AddrPort(), &m)
 	if !propagate {
@@ -737,7 +801,7 @@ func (s *Server) SendToNode(ctx context.Context, b []byte, node Addr, maximum in
 	if binding == nil {
 		return false, fmt.Errorf("no socket available: %s", node.AddrPort())
 	}
-	n, err := repeatsend(ctx, binding.pc, node.Raw(), b, s.queryResendDelay(), maximum)
+	n, err := repeatsend(ctx, binding.pc, node.Raw(), b, s.queryResendDelay(), maximum, s.retryon)
 	if err != nil {
 		return false, err
 	}
@@ -815,7 +879,7 @@ func (s *Server) Available() bool {
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return len(s.bindings) > 0
+	return !s.passive && len(s.bindings) > 0
 }
 
 func (s *Server) createToken(addr Addr) string {
@@ -843,22 +907,25 @@ func (qr QueryResult) ToError() error {
 	return nil
 }
 
-// Converts a Server QueryResult to a traversal.QueryResult.
-func (me QueryResult) TraversalQueryResult(addr krpc.NodeAddr) (ret traversal.QueryResult) {
+// Converts a Server QueryResult to a traversal2.QueryResult.
+func (me QueryResult) TraversalQueryResult(addr krpc.NodeAddr) (traversal2.QueryResult, error) {
 	r := me.Reply.R
 	if r == nil {
-		return
+		if err := me.ToError(); err != nil { // transport error (timeout, send failure).
+			return traversal2.QueryResult{}, err
+		}
+		if me.Reply.E != nil { // the remote answered with a krpc error, return what they sent.
+			return traversal2.QueryResult{}, *me.Reply.E
+		}
+		return traversal2.QueryResult{}, errors.New("reply missing response body") // neither R nor E: malformed.
 	}
-	ret.ResponseFrom = &krpc.NodeInfo{
-		Addr: addr,
-		ID:   r.ID,
-	}
-	ret.Nodes = r.Nodes
-	ret.Nodes6 = r.Nodes6
-	if r.Token != nil {
-		ret.ClosestData = *r.Token
-	}
-	return
+	return traversal2.QueryResult{
+		IP:           me.Reply.IP.AddrPort,
+		ResponseFrom: &krpc.NodeInfo{Addr: addr, ID: r.ID},
+		Nodes:        append(r.Nodes6, r.Nodes...),
+		Peers:        r.Values,
+		Token:        langx.Zero(r.Token),
+	}, nil
 }
 
 // The zero value for QueryInput uses reasonable/traditional defaults on Server methods.
@@ -1002,11 +1069,11 @@ func (s *Server) Nodes() (nis []krpc.NodeInfo) {
 // Stops the server network activity and blocks until the goroutines it
 // started (per binding) have exited. This is all that's required to
 // clean-up a Server.
-func (s *Server) Close() {
+func (s *Server) Close() error {
 	s.mu.Lock()
 	if s.isClosed() {
 		s.mu.Unlock()
-		return
+		return nil
 	}
 	close(s.closed)
 	bindings := slices.Clone(s.bindings)
@@ -1024,6 +1091,12 @@ func (s *Server) Close() {
 		b.pc.Close()
 	}
 	s.wg.Wait()
+
+	sctx, done := context.WithTimeout(context.Background(), 15*time.Second)
+	defer done()
+	errorsx.Log(asynccompute.Shutdown(sctx, s.tasks))
+
+	return nil
 }
 
 func (s *Server) GetPeers(
@@ -1082,13 +1155,19 @@ func (s *Server) TraversalStartingNodes() (nodes []types.AddrMaybeId, err error)
 		// resolve, transmit or receive on the network. Nodes currently don't get expired from the
 		// table, so once we have some entries, we should never have to fallback.
 		// s.logger().Println("falling back on starting nodes")
-		addrs, err := fn(context.Background(), s.dnscache)
+		starting, err := fn(context.Background(), s.dnscache)
 		if err != nil {
 			return nil, errorsx.Wrap(err, "getting starting nodes")
 		}
 
-		for _, a := range addrs {
-			nodes = append(nodes, types.AddrMaybeId{Addr: a.KRPC()})
+		for _, n := range starting {
+			nodes = append(nodes, n.MaybeId())
+
+			// nodes with an id (i.e. restored from a previous run) belong in the table, not only
+			// in the traversal. the ones without are routers, only good for starting a traversal.
+			if !n.Id.IsZero() {
+				errorsx.Log(errorsx.Wrap(s.AddNode(n), "unable to add starting node"))
+			}
 		}
 	}
 
@@ -1097,20 +1176,6 @@ func (s *Server) TraversalStartingNodes() (nodes []types.AddrMaybeId, err error)
 	}
 
 	return nodes, nil
-}
-
-func (s *Server) AddNodesFromFile(fileName string) (added int, err error) {
-	ns, err := ReadNodesFromFile(fileName)
-	if err != nil {
-		log.Println("failed to read peers", err)
-		return
-	}
-
-	if s.AddNode(ns...) == nil {
-		added += len(ns)
-	}
-
-	return added, nil
 }
 
 func (s *Server) logger() logging {
@@ -1125,59 +1190,54 @@ func (s *Server) PeerStore() peer_store.Interface {
 	return s.peers
 }
 
-func (s *Server) refreshBucket(binding *socketbinding, bucketIndex int) *traversal.Stats {
-	id := binding.table.randomIdForBucket(binding.ID(), bucketIndex)
-	op := traversal.Start(traversal.OperationInput{
-		Target: id.AsByteArray(),
-		Alpha:  3,
-		// Running this to completion with K matching the full-bucket size should result in a good,
-		// full bucket, since the Server will add nodes that respond to its table to replace the bad
-		// ones we're presumably refreshing. It might be possible to terminate the traversal early
-		// as soon as the bucket is good.
-		K: binding.table.K(),
-		DoQuery: func(ctx context.Context, addr krpc.NodeAddr) traversal.QueryResult {
-			res := FindNode(ctx, s, NewAddr(addr.AddrPort), s.ID(addr.AddrPort).AsByteArray(), id, s.defaultWant)
+// refreshBucket walks find_node toward a random id inside the bucket until it is full and healthy.
+// Running this to completion with K matching the full-bucket size should result in a good, full
+// bucket, since the Server will add nodes that respond to its table to replace the bad ones we're
+// presumably refreshing.
+func (s *Server) refreshBucket(ctx context.Context, binding *socketbinding, bucketIndex int) (traversal2.Stats, error) {
+	return s.walkFindNode(
+		ctx,
+		binding,
+		binding.table.randomIdForBucket(binding.ID(), bucketIndex),
+		binding.table.K(),
+		func() bool { return binding.shouldStopRefreshingBucket(bucketIndex) },
+	)
+}
+
+// walkFindNode walks find_node toward target, seeded from the table or the routers when the table is
+// empty, until the traversal stalls or done reports true. Responders are added to the table as a
+// side effect of the queries.
+func (s *Server) walkFindNode(ctx context.Context, binding *socketbinding, target int160.T, k int, done func() bool) (traversal2.Stats, error) {
+	seeds, err := s.TraversalStartingNodes()
+	if err != nil {
+		return traversal2.Stats{}, err
+	}
+
+	tr := traversal2.New(
+		target,
+		traversal2.QuerierFunc(func(ctx context.Context, addr krpc.NodeAddr, target int160.T, _ bool) (traversal2.QueryResult, error) {
+			res := FindNode(ctx, s, NewAddr(addr.AddrPort), s.ID(addr.AddrPort).AsByteArray(), target, s.defaultWant)
 			if err := res.Err; err != nil && !errors.Is(err, ErrTransactionTimeout) {
 				binding.logger().Printf("error doing find node while refreshing bucket: %v\n", err)
 			}
 			return res.TraversalQueryResult(addr)
-		},
-		NodeFilter: s.TraversalNodeFilter,
-	})
-	defer func() {
-		op.Stop()
-		<-op.Stopped()
-	}()
-	b := &binding.table.buckets[bucketIndex]
-wait:
-	for {
-		if binding.shouldStopRefreshingBucket(bucketIndex) {
-			break wait
-		}
+		}),
+		traversal2.WithK(k),
+		traversal2.WithNodeFilter(s.TraversalNodeFilter),
+		traversal2.WithMaybeIdSeeds(seeds...),
+	)
 
-		nodes := slicesx.MapTransform(func(n *node) types.AddrMaybeId {
-			return n.MaybeId()
-		}, slices.Collect(binding.notBadNodes())...)
-		op.AddNodes(nodes)
-		bucketChanged := b.changed.Signaled()
-		select {
-		case <-op.Stalled():
-			break wait
-		case <-bucketChanged:
-		case <-s.closed:
+	for range tr.Results(ctx) {
+		if done() {
+			break
 		}
+		// replaces v1's bucketChanged wakeup.
+		tr.AddNodes(slicesx.MapTransform(func(n *node) krpc.NodeInfo {
+			return n.NodeInfo()
+		}, slices.Collect(binding.notBadNodes())...)...)
 	}
-	return op.Stats()
-}
 
-func (s *Server) shouldBootstrap() bool {
-	return s.lastBootstrap.IsZero() || time.Since(s.lastBootstrap) > 30*time.Minute
-}
-
-func (s *Server) shouldBootstrapUnlocked() bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.shouldBootstrap()
+	return tr.Stats(), tr.Err() // Err is only ever our ctx ending.
 }
 
 // A routine that maintains the Server's routing table, by pinging questionable nodes, and
@@ -1185,48 +1245,83 @@ func (s *Server) shouldBootstrapUnlocked() bool {
 // having set it up. It is not necessary to explicitly Bootstrap the Server once this routine has
 // started.
 func (s *Server) TableMaintainer(ctx context.Context) {
+	if s.isClosed() || s.passive {
+		return
+	}
+
+	// tracked so Close waits for the maintainer before closing the ping pool it submits to.
+	s.wg.Add(1)
+	defer s.wg.Done()
+
+	// the maintainer must stop promptly on Close, even in the middle of a pass.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		select {
+		case <-s.closed:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+
 	freq := rate.NewLimiter(rate.Every(5*time.Minute), 1)
-	logger := s.logger()
 	for {
 		if err := freq.Wait(ctx); err != nil {
 			log.Println("table maintenance failed", err)
 			return
 		}
 
-		if s.shouldBootstrapUnlocked() {
-			stats, err := s.Bootstrap(ctx)
-			if err != nil {
-				log.Printf("error bootstrapping during bucket refresh: %v\n", err)
-				continue
-			}
-			logger.Printf("bucket refresh bootstrap stats: %v\n", stats)
-		}
-
 		s.mu.RLock()
 		bindings := slices.Clone(s.bindings)
 		s.mu.RUnlock()
 		for _, binding := range bindings {
-			for i := range binding.table.buckets {
-				binding.pingQuestionableNodesInBucket(s, i)
-				if binding.shouldStopRefreshingBucket(i) {
-					continue
-				}
-				logger.Printf("refreshing bucket %v\n", i)
-				stats := s.refreshBucket(binding, i)
-				logger.Printf("finished refreshing bucket %v: %v\n", i, stats)
-				if !binding.shouldStopRefreshingBucket(i) {
-					// Presumably we couldn't fill the bucket anymore, so assume we're as deep in the
-					// available node space as we can go.
-					break
-				}
-			}
+			s.refreshBuckets(ctx, binding)
 		}
+
 		select {
 		case <-s.closed:
+			return
+		case <-ctx.Done():
 			return
 		case <-time.After(time.Minute):
 		}
 	}
+}
+
+// refreshBuckets pings and refreshes the unhealthy buckets of a binding, shared by
+// TableMaintainer and Bootstrap.
+func (s *Server) refreshBuckets(ctx context.Context, binding *socketbinding) (total traversal2.Stats) {
+	logger := s.logger()
+
+	// walk toward our own id first (v1's bootstrap, kademlia's self lookup) so the closest buckets
+	// fill, the bucket loop below stops at the first unfillable one.
+	stats, err := s.walkFindNode(ctx, binding, binding.ID(), s.selfWalkK, func() bool { return false })
+	if err != nil {
+		logger.Printf("error walking toward our own id: %v\n", err)
+	}
+	total = total.Add(stats)
+
+	for i := range binding.table.buckets {
+		binding.pingQuestionableNodesInBucket(ctx, s, i)
+		if binding.shouldStopRefreshingBucket(i) {
+			continue
+		}
+
+		logger.Printf("refreshing bucket %v\n", i)
+		stats, err := s.refreshBucket(ctx, binding, i)
+		if err != nil { // seeds unavailable (DNS, no routers) or our ctx ended.
+			binding.logger().Printf("error refreshing bucket %d: %v\n", i, err)
+		}
+		logger.Printf("finished refreshing bucket %v: %v\n", i, stats)
+		total = total.Add(stats)
+
+		if !binding.shouldStopRefreshingBucket(i) {
+			// Presumably we couldn't fill the bucket anymore, so assume we're as deep in the
+			// available node space as we can go.
+			break
+		}
+	}
+	return total
 }
 
 // Whether we should consider a node for contact based on its address and possible ID.

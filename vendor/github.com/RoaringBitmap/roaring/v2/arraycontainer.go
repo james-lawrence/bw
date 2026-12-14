@@ -428,12 +428,20 @@ func (ac *arrayContainer) iorBitmap(bc2 *bitmapContainer) container {
 	return bc1
 }
 
+// arrayRunInsertMaxRuns is the most runs iorRun16 inserts into the array one
+// at a time. Each insert moves the tail of the array, so past a few runs one
+// merge is usually cheaper.
+const arrayRunInsertMaxRuns = 4
+
 func (ac *arrayContainer) iorRun16(rc *runContainer16) container {
 	runCardinality := rc.getCardinality()
 	// heuristic for if the container should maybe be an
 	// array container.
 	if runCardinality < ac.getCardinality() &&
 		runCardinality+ac.getCardinality() < arrayDefaultMaxSize {
+		if len(rc.iv) > arrayRunInsertMaxRuns {
+			return ac.iorArray(rc.toArrayContainer())
+		}
 		var result container
 		result = ac
 		for _, run := range rc.iv {
@@ -1023,7 +1031,7 @@ func (ac *arrayContainer) clone() container {
 }
 
 func (ac *arrayContainer) contains(x uint16) bool {
-	return binarySearch(ac.content, x) >= 0
+	return searchUint16(ac.content, x) >= 0
 }
 
 func (ac *arrayContainer) loadData(bitmapContainer *bitmapContainer) {
@@ -1193,7 +1201,7 @@ func (ac *arrayContainer) nextAbsentValue(target uint16) int {
 	}
 
 	if low == cardinality-1 {
-		return int(ac.content[cardinality-1] + 1)
+		return int(ac.content[cardinality-1]) + 1
 	}
 
 	return int(ac.content[low] + 1)
@@ -1311,8 +1319,8 @@ func (ac *arrayContainer) toEfficientContainer() container {
 	sizeAsBitmapContainer := bitmapContainerSizeInBytes()
 	card := ac.getCardinality()
 	sizeAsArrayContainer := arrayContainerSizeInBytes(card)
-	if sizeAsRunContainer < minOfInt(sizeAsBitmapContainer, sizeAsArrayContainer) {
-		return newRunContainer16FromArray(ac)
+	if numRuns <= maxRunsInRunContainer && sizeAsRunContainer < minOfInt(sizeAsBitmapContainer, sizeAsArrayContainer) {
+		return newRunContainer16FromArrayRuns(ac, numRuns)
 	}
 	if card <= arrayDefaultMaxSize {
 		return ac

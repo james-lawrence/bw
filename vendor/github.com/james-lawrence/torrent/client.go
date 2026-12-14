@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/netip"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -25,6 +26,7 @@ import (
 	"github.com/james-lawrence/torrent/storage"
 
 	pp "github.com/james-lawrence/torrent/btprotocol"
+	"github.com/james-lawrence/torrent/internal/atomicx"
 	"github.com/james-lawrence/torrent/internal/errorsx"
 	"github.com/james-lawrence/torrent/internal/langx"
 	"github.com/james-lawrence/torrent/internal/netx"
@@ -68,16 +70,13 @@ type Client struct {
 	config *ClientConfig
 
 	onClose []func()
-	conns   []sockets.Socket
+	// the bound sockets, replaced rather than appended to so readers never need the client lock.
+	conns *atomic.Pointer[[]sockets.Socket]
 	// the addresses conns listen on, recorded as sockets bind so dialing our
 	// own address is rejected before it reaches the self connection detection
 	// in outgoingConnection - which bans the address it dialed, taking every
 	// other peer sharing it down with it.
 	self *connections.BloomBanIP
-	// the dht server the client uses to identify itself and discover peers. never nil, it has no
-	// sockets until a packet socket is bound (see Bind) and until then identifies the client but doesn't
-	// talk to anyone. see BindDHT to replace it.
-	dht *dht.Server
 
 	dialing  *netx.RacingDialer
 	torrents *memoryseeding
@@ -186,7 +185,7 @@ func (cl *Client) start(md Metadata, options ...Tuner) (dlt *torrent, added bool
 	cl.lock()
 	defer cl.unlock()
 
-	go dlt.dhtAnnouncer(cl.dht)
+	go dlt.dhtAnnouncer(cl.config.dht)
 	dlt.updateWantPeersEvent()
 
 	return dlt, true, nil
@@ -198,11 +197,17 @@ func (cl *Client) Stop(t Metadata) (err error) {
 	return cl.torrents.Drop(t.ID)
 }
 
+// Remove the specified torrent, in addition to halting all network activity (see Stop) the
+// stored metadata and progress are deleted so the torrent is not reloaded when a peer connects.
+func (cl *Client) Remove(t Metadata) (err error) {
+	return cl.torrents.Remove(t.ID)
+}
+
 // LocalPort16 returns the local port being listened on.
 // this is method is odd given a client can be attached to multiple ports on different
 // listeners.
 func (cl *Client) LocalPort16() (port uint16) {
-	if port = cl.dht.DynamicAddrPort().Port(); port > 0 {
+	if port = cl.config.dht.DynamicAddrPort().Port(); port > 0 {
 		return port
 	}
 
@@ -234,23 +239,17 @@ func NewClient(cfg *ClientConfig) (_ *Client, err error) {
 		)
 	}
 
-	// a client identifies itself to peers by the id of its dht server, so it always has one. a server
-	// with sockets replaces this when it is bound, see BindDHT.
-	d, err := dht.NewServer(32)
-	if err != nil {
-		return nil, err
-	}
-
 	cl := &Client{
 		config:   cfg,
 		closed:   make(chan struct{}),
 		torrents: NewCache(cfg.defaultMetadata, NewBitmapCache(cfg.defaultCacheDirectory)),
 		_mu:      &sync.RWMutex{},
+		conns:    atomicx.Pointer([]sockets.Socket(nil)),
 		dialing:  netx.NewRacing(cfg.dialPoolSize),
-		// our own addresses do not stop being ours, so this never expires.
-		self: connections.NewBloomBanIP(math.MaxInt64),
-		dht:  d,
+		self:     connections.NewBloomBanIP(math.MaxInt64),
 	}
+
+	cl.config.dht.AttachAnnouncer(dht.PeerAnnounceFn(cl.onDHTAnnouncePeer))
 
 	defer func() {
 		if err != nil {
@@ -266,13 +265,12 @@ func (cl *Client) Config() *ClientConfig {
 	return cl.config
 }
 
-// Bind the socket to this client. packet sockets are also served by the dht server of the client.
+// Bind the socket to this client. packet sockets are also served by the dht server of the client,
+// binding a socket the dht server is already bound to (see Gateway.Bind) is harmless.
 func (cl *Client) Bind(s sockets.Socket) (err error) {
-	if pc, ok := s.(net.PacketConn); ok {
-		cl.config.debug().Printf("serving dht server %p on %v\n", cl.dht, pc.LocalAddr())
-		if err = cl.dht.Serve(context.Background(), pc); err != nil {
-			return err
-		}
+	// the dht goes first, the client identifies itself with it as soon as it accepts connections.
+	if err = cl.config.dht.Bind(s); err != nil {
+		return err
 	}
 
 	go cl.acceptConnections(s)
@@ -283,24 +281,12 @@ func (cl *Client) Bind(s sockets.Socket) (err error) {
 	} else {
 		cl.self.Inhibit(selfip(addr), int(addr.Port()), errorsx.New("listening on this address"))
 	}
-	cl.conns = append(cl.conns, s)
+	// bind holds the client lock, so there is only ever one writer.
+	bound := append(slices.Clone(langx.Zero(cl.conns.Load())), s)
+	cl.conns.Store(&bound)
 	cl.unlock()
 
 	return nil
-}
-
-// BindDHT replaces the dht server of the client, nil is ignored. do this before binding sockets (see Bind),
-// the client identifies itself to peers with the id of its dht server and packet sockets are served by it.
-func (cl *Client) BindDHT(d *dht.Server) {
-	if d == nil {
-		return
-	}
-
-	d.AttachAnnouncer(dht.PeerAnnounceFn(cl.onDHTAnnouncePeer))
-
-	cl.lock()
-	cl.dht = d
-	cl.unlock()
 }
 
 // Closed returns a channel to detect when the client is closed.
@@ -344,8 +330,8 @@ func (cl *Client) Close() error {
 	default:
 		close(cl.closed)
 	}
-	if cl.dht != nil {
-		cl.dht.DetachAnnouncer(dht.PeerAnnounceFn(cl.onDHTAnnouncePeer))
+	if cl.config.dht != nil {
+		cl.config.dht.DetachAnnouncer(dht.PeerAnnounceFn(cl.onDHTAnnouncePeer))
 	}
 
 	// torrents close first so their connections can flush their closing packets, closing the
@@ -426,18 +412,15 @@ func (cl *Client) establishOutgoingConnEx(ctx context.Context, t *torrent, addr 
 	)
 
 	cl.lock()
-	conns := make([]netx.DialableNetwork, 0, len(cl.conns))
-	for _, c := range cl.conns {
+	listeners := langx.Zero(cl.conns.Load())
+	conns := make([]netx.DialableNetwork, 0, len(listeners))
+	for _, c := range listeners {
 		conns = append(conns, c)
 	}
 	cl.unlock()
 
 	if len(conns) == 0 {
 		return nil, errorsx.Errorf("unable to dial due to no servers")
-	}
-
-	if err = cl.config.dialRateLimiter.Wait(ctx); err != nil {
-		return nil, errorsx.Wrap(err, "dial rate limit failed")
 	}
 
 	if nc, err = cl.dialing.Dial(ctx, t.dialTimeout(), addr.String(), conns...); err != nil {
@@ -482,7 +465,7 @@ func (cl *Client) establishOutgoingConn(ctx context.Context, t *torrent, addr ne
 			return
 		}
 
-		err = errorsx.Wrapf(err, "outgoing conn failed %s - %s - %v - %v", t.md.ID, t.md.DisplayName, cl.dht.AddrPort(addr), addr)
+		err = errorsx.Wrapf(err, "outgoing conn failed %s - %s - %v - %v", t.md.ID, t.md.DisplayName, cl.config.dht.AddrPort(addr), addr)
 		if cause := errorsx.Ignore(err, context.DeadlineExceeded); cause != nil {
 			cl.config.debug().Println(cause)
 		}
@@ -537,11 +520,11 @@ func (cl *Client) outgoingConnection(ctx context.Context, t *torrent, p Peer) (e
 	// due to network topologies (NAT, LAN, WAN) we have to detect this situation
 	// from the origin of the connection and ban the address we connected to.
 	remoteAddrPort, _ := netx.AddrPort(c.conn.RemoteAddr())
-	if c.PeerID == cl.dht.ID(remoteAddrPort) {
+	if c.PeerID == cl.config.dht.ID(remoteAddrPort) {
 		cause := connections.NewBanned(
 			c.conn,
 			true,
-			errorsx.Errorf("detected connection to self - %s vs %s - %s", c.PeerID, cl.dht.ID(remoteAddrPort), c.conn.RemoteAddr().String()),
+			errorsx.Errorf("detected connection to self - %s vs %s - %s", c.PeerID, cl.config.dht.ID(remoteAddrPort), c.conn.RemoteAddr().String()),
 		)
 		_ = cl.config.Handshaker.Release(
 			c.conn,
@@ -587,7 +570,7 @@ func (cl *Client) initiateHandshakes(c *connection, t *torrent) (err error) {
 
 	outgoingRemote, _ := netx.AddrPort(c.conn.RemoteAddr())
 	ebits, info, err := pp.Handshake{
-		PeerID: cl.dht.ID(outgoingRemote).AsByteArray(),
+		PeerID: cl.config.dht.ID(outgoingRemote).AsByteArray(),
 		Bits:   cl.config.extensionbits,
 	}.Outgoing(c.rw(), t.md.ID.AsByteArray())
 
@@ -595,7 +578,7 @@ func (cl *Client) initiateHandshakes(c *connection, t *torrent) (err error) {
 		return errorsx.Wrapf(err, "bittorrent protocol handshake failure: %s", t.md.ID)
 	}
 
-	cl.config.debug().Println("initiated outgoing connection", cl.dht.ID(outgoingRemote), "->", int160.FromByteArray(info.PeerID))
+	cl.config.debug().Println("initiated outgoing connection", cl.config.dht.ID(outgoingRemote), "->", int160.FromByteArray(info.PeerID))
 
 	c.PeerExtensionBytes = ebits
 	c.PeerID = int160.FromByteArray(info.PeerID)
@@ -630,7 +613,7 @@ func (cl *Client) receiveHandshakes(c *connection) (t *torrent, err error) {
 
 	incomingRemote, _ := netx.AddrPort(c.conn.RemoteAddr())
 	ebits, info, err := pp.Handshake{
-		PeerID: cl.dht.ID(incomingRemote).AsByteArray(),
+		PeerID: cl.config.dht.ID(incomingRemote).AsByteArray(),
 		Bits:   cl.config.extensionbits,
 	}.Incoming(buffered)
 
@@ -690,7 +673,7 @@ type Handle interface {
 // AddDHTNodes adds nodes to the DHT servers.
 func (cl *Client) AddDHTNodes(nodes []string) {
 	// a server without sockets isn't talking to anyone, nodes added to it are never used.
-	if !cl.dht.Available() {
+	if !cl.config.dht.Available() {
 		return
 	}
 
@@ -704,12 +687,12 @@ func (cl *Client) AddDHTNodes(nodes []string) {
 		ni := krpc.NodeInfo{
 			Addr: krpc.NewNodeAddrFromAddrPort(addrport),
 		}
-		cl.dht.AddNode(ni)
+		cl.config.dht.AddNode(dht.NodeFromKRPC(ni))
 	}
 }
 
 func (cl *Client) newConnection(nc net.Conn, outgoing bool, remoteAddr netip.AddrPort) (c *connection) {
-	c = newConnection(cl.config, nc, outgoing, remoteAddr, &cl.config.extensionbits, cl.LocalPort16(), cl.dht.AddrPort(remoteAddr))
+	c = newConnection(cl.config, nc, outgoing, remoteAddr, &cl.config.extensionbits, cl.LocalPort16(), cl.config.dht.AddrPort(remoteAddr))
 	c.setRW(connStatsReadWriter{nc, c})
 	c.r = &rateLimitedReader{
 		l: cl.config.DownloadRateLimiter,
@@ -717,7 +700,7 @@ func (cl *Client) newConnection(nc net.Conn, outgoing bool, remoteAddr netip.Add
 	}
 
 	if nc != nil {
-		cl.config.debug().Printf("initialized with remote %v|%v %v (outgoing=%t)\n", cl.dht.DynamicAddrPort(), nc.LocalAddr(), remoteAddr, outgoing)
+		cl.config.debug().Printf("initialized with remote %v|%v %v (outgoing=%t)\n", cl.config.dht.DynamicAddrPort(), nc.LocalAddr(), remoteAddr, outgoing)
 	}
 
 	return c
@@ -747,7 +730,7 @@ func (cl *Client) onDHTAnnouncePeer(id int160.T, peer netip.AddrPort, portOk boo
 }
 
 func (cl *Client) eachListener(f func(sockets.Socket) bool) {
-	for _, s := range cl.conns {
+	for _, s := range langx.Zero(cl.conns.Load()) {
 		if !f(s) {
 			break
 		}
@@ -767,13 +750,13 @@ func (cl *Client) publicIP(peer netip.Addr) netip.Addr {
 	if peer.Is4() {
 		return netx.FirstAddrOrZero(
 			cl.findListenerIP(func(ip netip.Addr) bool { return ip.Is4() && ip.IsValid() }),
-			cl.dht.DynamicAddrPort().Addr(),
+			cl.config.dht.DynamicAddrPort().Addr(),
 		)
 	}
 
 	return netx.FirstAddrOrZero(
 		cl.findListenerIP(func(ip netip.Addr) bool { return ip.Is6() && ip.IsValid() }),
-		cl.dht.DynamicAddrPort().Addr(),
+		cl.config.dht.DynamicAddrPort().Addr(),
 	)
 }
 

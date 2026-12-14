@@ -23,9 +23,13 @@ import (
 	"github.com/anacrolix/missinggo/slices"
 	"github.com/james-lawrence/torrent/dht"
 	"github.com/james-lawrence/torrent/dht/int160"
+	"github.com/james-lawrence/torrent/internal/asynccompute"
+	"github.com/james-lawrence/torrent/internal/asyncx"
 	"github.com/james-lawrence/torrent/internal/atomicx"
+	"github.com/james-lawrence/torrent/internal/backoffx"
 	"github.com/james-lawrence/torrent/internal/bitmapx"
 	"github.com/james-lawrence/torrent/internal/bytesx"
+	"github.com/james-lawrence/torrent/internal/chansync"
 	"github.com/james-lawrence/torrent/internal/errorsx"
 	"github.com/james-lawrence/torrent/internal/iox"
 	"github.com/james-lawrence/torrent/internal/langx"
@@ -118,7 +122,7 @@ func TuneResetTrackingStats(s *Stats) Tuner {
 		t.rLock()
 		defer t.rUnlock()
 		*s = t.Stats()
-		t.stats = t.stats.ResetTransferMetrics()
+		t.stats.ResetTransferMetrics()
 		return nil
 	}
 }
@@ -128,7 +132,7 @@ func TuneReadPeerID(id *int160.T) Tuner {
 	return func(t *torrent) error {
 		t.rLock()
 		defer t.rUnlock()
-		*id = t.cln.dht.ID(t.cln.dht.DynamicAddrPort())
+		*id = t.cln.config.dht.ID(t.cln.config.dht.DynamicAddrPort())
 		return nil
 	}
 }
@@ -166,7 +170,7 @@ func TuneReadBytesRemaining(v *int64) Tuner {
 		t.rLock()
 		defer t.rUnlock()
 
-		*v = max(int64(t.chunks.Read(copSnapshot(&Stats{})).Remaining), 0)
+		*v = max(int64(t.chunks.Read(rcoptSnapshot(&Stats{})).Remaining), 0)
 		return nil
 	}
 }
@@ -205,7 +209,7 @@ func TuneReadPeers(peers *[]Peer) Tuner {
 func TuneClientPeer(cl *Client) Tuner {
 	return func(t *torrent) error {
 		ps := []Peer{}
-		id := cl.dht.ID(cl.dht.DynamicAddrPort())
+		id := cl.config.dht.ID(cl.config.dht.DynamicAddrPort())
 
 		for _, la := range cl.ListenAddrs() {
 			addrport := errorsx.Must(netx.AddrPort(la))
@@ -248,7 +252,9 @@ func TunePublicTrackers(trackers ...string) Tuner {
 		go func() {
 			<-t.GotInfo()
 
-			if t.info.Private != nil && langx.Zero(t.info.Private) {
+			// the channel is also closed when the torrent closes without the info.
+			info := t.Info()
+			if info == nil || (info.Private != nil && langx.Zero(info.Private)) {
 				return
 			}
 
@@ -272,7 +278,7 @@ func TuneNewConns(t *torrent) error {
 // used after info has been received to mark all chunks missing.
 // will only happen if missing and completed are zero.
 func TuneAutoDownload(t *torrent) error {
-	if t.chunks.Cardinality(t.chunks.completed)+t.chunks.Cardinality(t.chunks.missing) > 0 {
+	if t.chunks.Read(rcoptCardinality(t.chunks.completed))+t.chunks.Read(rcoptCardinality(t.chunks.missing)) > 0 {
 		return nil
 	}
 
@@ -295,14 +301,27 @@ func TuneDownloadRange(offset int64, length int64) Tuner {
 	}
 }
 
-// Announce to trackers looking for at least one successful request that returns peers.
+// Announce once to each of the trackers, outside of the announce schedule. used for events (started, completed).
 func TuneAnnounceOnce(options ...tracker.AnnounceOption) Tuner {
 	return func(t *torrent) error {
-		go TrackerAnnounceUntil(context.Background(), t, func() bool {
-			return true
-		}, options...)
+		var failed error
 
-		return nil
+		for _, uri := range t.md.Trackers {
+			qctx, done := context.WithTimeout(context.Background(), time.Second)
+			failed = errors.Join(failed, t.tasks.MaybeRun(qctx, func(ctx context.Context) error {
+				_, peers, err := TrackerAnnounceOnce(ctx, t, uri, options...)
+				if err = errorsx.Ignore(err, ErrNoPeers); err != nil {
+					t.cln.config.errors().Printf("announce failed infohash=%s tracker=%s outcome=%s reason=%q\n", t.md.ID, traceTrackerURI(uri), traceTrackerOutcome(err), traceTrackerReason(err))
+					return nil
+				}
+
+				t.addPeers(peers...)
+				return nil
+			}))
+			done()
+		}
+
+		return failed
 	}
 }
 
@@ -429,7 +448,7 @@ func TuneVerifyBitmap(unverified *roaring.Bitmap, n uint64) Tuner {
 
 		t.chunks.Mut(DownloadedSnapshotRestore(unverified))
 
-		downloaded := t.chunks.Read(copCompletedPieces)
+		downloaded := t.chunks.Read(rcoptCompletedPieces)
 		if downloaded.IsEmpty() {
 			return nil
 		}
@@ -448,7 +467,7 @@ func TuneVerifyBitmap(unverified *roaring.Bitmap, n uint64) Tuner {
 		// the bitmap is correct, count the pieces that weren't sampled as validated now. they are
 		// credited so that hashing them later (when they are read) doesn't count them a second time.
 		unsampled := bitmapx.AndNot(downloaded, sample)
-		t.chunks.Mut(chunkoptCredit(unsampled))
+		t.chunks.Mut(wcoptCredit(unsampled))
 		unsampled.Iterate(func(pid uint32) bool {
 			if p := t.piece(int(pid)); p != nil {
 				n := p.Length()
@@ -481,7 +500,10 @@ func TuneRecordMetadata(t *torrent) error {
 		return ErrTorrentAttemptedToPersistNilMetadata
 	}
 
-	t.md.InfoBytes = t.metadataBytes
+	t.nameMu.Lock()
+	t.md.InfoBytes = t.metadata.Bytes()
+	t.nameMu.Unlock()
+
 	return errorsx.LogErr(errorsx.Wrap(t.cln.torrents.Write(t.Metadata()), "failed to perist torrent file"))
 }
 
@@ -635,8 +657,13 @@ func zeroTorrent(md Metadata, options ...Tuner) *torrent {
 	mu := &sync.RWMutex{}
 	chunkcond := sync.NewCond(&sync.Mutex{})
 	tmp := &torrent{
-		_mu: mu,
-		md:  md,
+		_mu:  mu,
+		info: atomicx.PointerOf[metainfo.Info](nil),
+		tasks: asynccompute.New(
+			func(ctx context.Context, w func(context.Context) error) error { return w(ctx) },
+			asynccompute.Backlog[func(context.Context) error](128),
+		),
+		md: md,
 		peers: newPeerPool(32, math.MaxUint64, func(p Peer) peerPriority {
 			return 0
 		}),
@@ -647,12 +674,12 @@ func zeroTorrent(md Metadata, options ...Tuner) *torrent {
 		pex:                     newPex(),
 		storage:                 storage.NewZero(),
 		digests:                 new(digests),
-		wantPeersEvent:          make(chan struct{}, 1),
+		wantpeers:               asyncx.NewWakeup(),
 		closed:                  make(chan struct{}),
 		lastConnection:          atomicx.Pointer(time.Now()),
 		lastActivity:            atomicx.Pointer(time.Now()),
 		event:                   &sync.Cond{L: mu},
-		chunks:                  newChunks(defaultChunkSize, metainfo.NewInfo(), chunkoptCond(chunkcond)),
+		chunks:                  newChunks(defaultChunkSize, metainfo.NewInfo(), wcoptCond(chunkcond)),
 	}
 
 	*tmp.digests = newDigestsFromTorrent(tmp)
@@ -665,9 +692,14 @@ func newTorrent(cl *Client, src Metadata, options ...Tuner) *torrent {
 	chunkcond := sync.NewCond(&sync.Mutex{})
 
 	t := &torrent{
-		md:  src,
-		cln: cl,
-		_mu: m,
+		md:   src,
+		cln:  cl,
+		_mu:  m,
+		info: atomicx.PointerOf[metainfo.Info](nil),
+		tasks: asynccompute.New(
+			func(ctx context.Context, w func(context.Context) error) error { return w(ctx) },
+			asynccompute.Backlog[func(context.Context) error](128),
+		),
 		peers: newPeerPool(32, cl.config.PeerMaxAttempts, func(p Peer) peerPriority {
 			return bep40PriorityIgnoreError(cl.publicAddr(p.AddrPort), p.AddrPort)
 		}),
@@ -676,15 +708,14 @@ func newTorrent(cl *Client, src Metadata, options ...Tuner) *torrent {
 		storageOpener:           storage.NewClient(langx.FirstNonZero(src.Storage, cl.config.defaultStorage)),
 		maxEstablishedConns:     atomicx.Int32(defaultMaxEstablishedConns),
 		duplicateRequestTimeout: time.Second,
-		chunks:                  newChunks(langx.FirstNonZero(src.ChunkSize, defaultChunkSize), metainfo.NewInfo(), chunkoptCond(chunkcond)),
+		chunks:                  newChunks(langx.FirstNonZero(src.ChunkSize, defaultChunkSize), metainfo.NewInfo(), wcoptCond(chunkcond)),
 		pex:                     newPex(),
 		storage:                 storage.NewZero(),
 		digests:                 new(digests),
-		wantPeersEvent:          make(chan struct{}, 1),
+		wantpeers:               asyncx.NewWakeup(),
 		closed:                  make(chan struct{}),
 		lastConnection:          atomicx.Pointer(time.Now()),
 		lastActivity:            atomicx.Pointer(time.Now()),
-		idleTimeout:             cl.config.idleTimeout,
 		event:                   &sync.Cond{L: m},
 	}
 	*t.digests = newDigestsFromTorrent(t)
@@ -787,7 +818,7 @@ type torrent struct {
 	storage storage.TorrentImpl
 
 	// The info dict. nil if we don't have it (yet).
-	info  *metainfo.Info
+	info  *atomic.Pointer[metainfo.Info]
 	files []*File
 
 	// Active peer connections, running message stream loops. TODO: Make this
@@ -805,11 +836,18 @@ type torrent struct {
 	// active connections if we're told about the peer after connecting with
 	// them. That encourages us to reconnect to peers that are well known in
 	// the swarm.
-	peers          peerPool
-	wantPeersEvent chan struct{}
+	peers peerPool
+	// broadcast when peers become wanted, see updateWantPeersEvent. waiters sample the generation before
+	// checking wantPeers so a broadcast is never lost.
+	wantpeers *asyncx.Wakeup
+
+	// rare one off background work, shutdown with the torrent.
+	tasks *asynccompute.Pool[func(context.Context) error]
 
 	readabledataavailable atomic.Bool
-	metainfoAvailable     atomic.Bool
+
+	// set once the info is available or the torrent is closed, see GotInfo.
+	gotinfo chansync.SetOnce
 
 	// set by the first Client.Start of the torrent. the client also loads torrents on its own
 	// (a peer connecting, a dht announce) to seed them, those loads do not set it, so the first
@@ -819,10 +857,10 @@ type torrent struct {
 	// The bencoded bytes of the info dict. This is actively manipulated if
 	// the info bytes aren't initially available, and we try to fetch them
 	// from peers.
-	metadataBytes []byte
-	// Each element corresponds to the 16KiB metadata pieces. If true, we have
-	// received that piece.
-	metadataCompletedChunks []bool
+	// the pieces are tracked by the buffer, it is allocated once a peer reports the size.
+	metadata metadatabuf
+	// set while a connection is completing the metadata from the pieces.
+	metadataCompleting atomic.Bool
 
 	// chunks management tracks the current status of the different chunks
 	chunks *chunks
@@ -839,10 +877,6 @@ type torrent struct {
 	// last time the torrent made progress: a connection was established or dropped,
 	// or a piece was validated. drives idle unloading.
 	lastActivity *atomic.Pointer[time.Time]
-
-	// how long the torrent may be inactive before it is unloaded, zero disables.
-	// cloned from the client config when the torrent is created.
-	idleTimeout time.Duration
 
 	// signal events on this torrent.
 	event *sync.Cond
@@ -862,6 +896,8 @@ func (t *torrent) Storage() storage.TorrentImpl {
 
 // Metadata provides enough information to lookup the torrent again.
 func (t *torrent) Metadata() Metadata {
+	t.nameMu.RLock()
+	defer t.nameMu.RUnlock()
 	dup := t.md
 	return dup
 }
@@ -955,7 +991,7 @@ func (t *torrent) KnownSwarm() (ks []Peer) {
 
 func (t *torrent) setChunkSize(size uint64) {
 	t.md.ChunkSize = size
-	resetChunks(t.chunks, size, langx.FirstNonZero(t.info, metainfo.NewInfo()))
+	resetChunks(t.chunks, size, langx.FirstNonZero(t.info.Load(), metainfo.NewInfo()))
 }
 
 // There's a connection to that address already. Only checks established
@@ -1014,11 +1050,9 @@ func (t *torrent) addPeer(p Peer) int {
 }
 
 func (t *torrent) invalidateMetadata() {
-	for i := range t.metadataCompletedChunks {
-		t.metadataCompletedChunks[i] = false
-	}
+	t.metadata.Reset()
 	t.nameMu.Lock()
-	t.info = nil
+	t.info.Store(nil)
 	t.nameMu.Unlock()
 }
 
@@ -1027,32 +1061,10 @@ func (t *torrent) saveMetadataPiece(index int, data []byte) {
 		return
 	}
 
-	if index >= len(t.metadataCompletedChunks) {
-		t.cln.config.warn().Printf("%s: ignoring metadata piece %d\n", t, index)
+	if _, err := t.metadata.WriteAt(data, int64(metadataBlockSize*index)); err != nil {
+		t.cln.config.warn().Printf("%s: ignoring metadata piece %d: %v\n", t, index, err)
 		return
 	}
-
-	copy(t.metadataBytes[16*bytesx.KiB*index:], data)
-	t.metadataCompletedChunks[index] = true
-}
-
-func (t *torrent) metadataPieceCount() int {
-	return (len(t.metadataBytes) + (1 << 14) - 1) / (1 << 14)
-}
-
-func (t *torrent) haveMetadataPiece(piece int) bool {
-	if t.haveInfo() {
-		return (1<<14)*piece < len(t.metadataBytes)
-	}
-
-	return piece < len(t.metadataCompletedChunks) && t.metadataCompletedChunks[piece]
-}
-
-func (t *torrent) metadatalen() int {
-	if t == nil {
-		return 0
-	}
-	return len(t.metadataBytes)
 }
 
 func (t *torrent) setInfo(info *metainfo.Info) (err error) {
@@ -1068,8 +1080,8 @@ func (t *torrent) setInfo(info *metainfo.Info) (err error) {
 	}
 
 	t.nameMu.Lock()
-	t.info = info
-	t.md.InfoBytes = t.metadataBytes
+	t.info.Store(info)
+	t.md.InfoBytes = t.metadata.Bytes()
 	t.setChunkSize(langx.FirstNonZero(t.md.ChunkSize, defaultChunkSize))
 	t.nameMu.Unlock()
 
@@ -1086,7 +1098,7 @@ func (t *torrent) onSetInfo() {
 		}
 	}
 
-	t.metainfoAvailable.Store(true)
+	t.gotinfo.Set()
 	t.event.Broadcast()
 	t.updateWantPeersEvent()
 	t.startWebseeds()
@@ -1112,8 +1124,7 @@ func (t *torrent) setInfoBytes(b []byte) error {
 		return err
 	}
 
-	t.metadataBytes = b
-	t.metadataCompletedChunks = nil
+	t.metadata.Fill(b, metadataBlockSize)
 	// only the storage changed here (setInfo opens it), and digests may already
 	// have workers running against this exact pointer - so rebind the reader
 	// instead of replacing the struct underneath them.
@@ -1122,24 +1133,6 @@ func (t *torrent) setInfoBytes(b []byte) error {
 	t.onSetInfo()
 
 	return nil
-}
-
-func (t *torrent) haveAllMetadataPieces() bool {
-	if t.haveInfo() {
-		return true
-	}
-
-	if t.metadataCompletedChunks == nil {
-		return false
-	}
-
-	for _, have := range t.metadataCompletedChunks {
-		if !have {
-			return false
-		}
-	}
-
-	return true
 }
 
 // TODO: Propagate errors to disconnect peer.
@@ -1154,40 +1147,47 @@ func (t *torrent) setMetadataSize(bytes int) (err error) {
 		return errorsx.New("bad size")
 	}
 
-	if t.metadataBytes != nil && len(t.metadataBytes) == int(bytes) {
-		return nil
-	}
-
-	t.metadataBytes = make([]byte, bytes)
-	t.metadataCompletedChunks = make([]bool, (bytes+(1<<14)-1)/(1<<14))
+	// the size is set by the first peer to report it, connections report it concurrently.
+	t.metadata.Allocate(bytes, metadataBlockSize)
 
 	return nil
 }
 
-func (t *torrent) metadataPieceSize(piece int) int {
-	return metadataPieceSize(len(t.metadataBytes), piece)
-}
-
-func (t *torrent) newMetadataExtensionMessage(c *connection, msgType int, piece int, data []byte) btprotocol.Message {
+// newMetadataExtensionMessage builds a metadata extension message, the payload of a data message is the piece
+// read from the metadata. if the piece cannot be read the peer is rejected instead.
+func (t *torrent) newMetadataExtensionMessage(c *connection, msgType int, piece int) btprotocol.Message {
 	d := map[string]int{
 		"msg_type": msgType,
 		"piece":    piece,
 	}
 
-	if data != nil {
-		d["total_size"] = len(t.metadataBytes)
+	if msgType != btprotocol.DataMetadataExtensionMsgType {
+		return btprotocol.NewExtended(c.PeerExtensionIDs[btprotocol.ExtensionNameMetadata], bencode.MustMarshal(d))
 	}
 
-	p := append(bencode.MustMarshal(d), data...)
-	return btprotocol.NewExtended(c.PeerExtensionIDs[btprotocol.ExtensionNameMetadata], p)
+	d["total_size"] = t.metadata.Len()
+	header := bencode.MustMarshal(d)
+	data := io.NewSectionReader(&t.metadata, int64(metadataBlockSize*piece), int64(t.metadata.PieceSize(piece)))
+
+	p := bytes.NewBuffer(make([]byte, 0, len(header)+metadataBlockSize))
+	p.Write(header)
+	if _, err := p.ReadFrom(data); err != nil {
+		d = map[string]int{
+			"msg_type": btprotocol.RejectMetadataExtensionMsgType,
+			"piece":    piece,
+		}
+		return btprotocol.NewExtended(c.PeerExtensionIDs[btprotocol.ExtensionNameMetadata], bencode.MustMarshal(d))
+	}
+
+	return btprotocol.NewExtended(c.PeerExtensionIDs[btprotocol.ExtensionNameMetadata], p.Bytes())
 }
 
 func (t *torrent) haveInfo() bool {
-	return t.info != nil
+	return t.info.Load() != nil
 }
 
 func (t *torrent) usualPieceSize() int {
-	return int(t.info.PieceLength)
+	return int(t.info.Load().PieceLength)
 }
 
 func (t *torrent) close() error {
@@ -1203,6 +1203,9 @@ func (t *torrent) close() error {
 		return nil
 	default:
 		close(t.closed)
+		t.gotinfo.Set()
+		t.wantpeers.Close() // wakes the announcers so they stop.
+		go t.tasks.Close()  // not waited on, close holds the torrent lock and a task can be waiting for it.
 	}
 
 	t.stopWebseeds()
@@ -1223,12 +1226,14 @@ func (t *torrent) close() error {
 }
 
 func (t *torrent) writeChunk(piece int, begin int64, data []byte) (err error) {
-	if len(data) > int(t.info.PieceLength) {
+	info := t.info.Load()
+
+	if len(data) > int(info.PieceLength) {
 		return fmt.Errorf("long write")
 	}
 
 	// calculate offset for chunk
-	offset := (t.info.PieceLength * int64(piece)) + begin
+	offset := (info.PieceLength * int64(piece)) + begin
 
 	n, err := t.storage.WriteAt(data, offset)
 	if err == nil && n != len(data) {
@@ -1239,20 +1244,22 @@ func (t *torrent) writeChunk(piece int, begin int64, data []byte) (err error) {
 }
 
 func (t *torrent) pieceLength(piece uint64) btprotocol.Integer {
-	if t.info.PieceLength == 0 {
+	info := t.info.Load()
+
+	if info.PieceLength == 0 {
 		// There will be no variance amongst pieces. Only pain.
 		return 0
 	}
 
 	if piece == t.chunks.pieces-1 {
-		ret := btprotocol.Integer(t.info.TotalLength() % t.info.PieceLength)
+		ret := btprotocol.Integer(info.TotalLength() % info.PieceLength)
 		if ret == 0 {
-			return btprotocol.Integer(t.info.PieceLength)
+			return btprotocol.Integer(info.PieceLength)
 		}
 
 		return ret
 	}
-	return btprotocol.Integer(t.info.PieceLength)
+	return btprotocol.Integer(info.PieceLength)
 }
 
 // The worst connection is one that hasn't been sent, or sent anything useful
@@ -1294,6 +1301,11 @@ func (t *torrent) openNewConns() {
 	// log.Println("opening new connections initiated", t.md.ID)
 	// defer log.Println("opening new connections completed", t.md.ID)
 
+	// dialing uses up the pool of peers, when it runs low the dht announcer has to find more. it is only
+	// woken when the torrent is added and when its info arrives otherwise, so a torrent that lost its
+	// peers later on waited out the whole announce interval. the announcer rate limits itself.
+	defer t.updateWantPeersEvent()
+
 	for {
 		if !t.wantConns() {
 			t.cln.config.debug().Println("openNewConns: connections not wanted")
@@ -1327,13 +1339,24 @@ func (t *torrent) readAt(b []byte, off int64) (n int, err error) {
 // Returns an error if the metadata was completed, but couldn't be set for
 // some reason. Blame it on the last peer to contribute.
 func (t *torrent) maybeCompleteMetadata(c *connection) error {
-	if !t.haveAllMetadataPieces() {
+	if !t.metadata.Complete() {
 		// Don't have enough metadata pieces.
 		t.cln.config.debug().Printf("seeding(%t) %s: missing metadata from peers\n", t.seeding(), t)
 		return nil
 	}
 
-	if err := t.setInfoBytes(t.metadataBytes); err != nil {
+	// every connection that delivers the last piece lands here, only one completes the metadata.
+	// a failed attempt releases the guard so the pieces can be fetched again.
+	if !t.metadataCompleting.CompareAndSwap(false, true) {
+		return nil
+	}
+	defer t.metadataCompleting.Store(false)
+
+	if t.haveInfo() {
+		return nil
+	}
+
+	if err := t.setInfoBytes(t.metadata.Bytes()); err != nil {
 		t.invalidateMetadata()
 		return fmt.Errorf("error setting info bytes: %s", err)
 	}
@@ -1383,7 +1406,7 @@ func (t *torrent) deleteConnection(c *connection) (ret bool) {
 }
 
 func (t *torrent) assertNoPendingRequests() {
-	if n := t.chunks.Cardinality(t.chunks.inflight); n != 0 {
+	if n := t.chunks.Read(rcoptCardinality(t.chunks.inflight)); n != 0 {
 		t.cln.config.errors().Printf("still expecting %d requests c(%p)", n, t.chunks)
 	}
 }
@@ -1404,12 +1427,10 @@ func (t *torrent) wantPeers() (b bool) {
 	return t.needData() || t.seeding()
 }
 
+// wakes everything waiting for peers to be wanted, see wantpeers.
 func (t *torrent) updateWantPeersEvent() {
 	if t.wantPeers() {
-		select {
-		case t.wantPeersEvent <- struct{}{}:
-		default:
-		}
+		t.wantpeers.Broadcast()
 	}
 }
 
@@ -1474,7 +1495,7 @@ func (t *torrent) announceToDht(ctx context.Context, s *dht.Server, impliedPort 
 	ctx, done := context.WithTimeout(ctx, 5*time.Minute)
 	defer done()
 
-	ps, err := s.AnnounceTraversal(ctx, t.md.ID, dht.AnnouncePeer(s, impliedPort))
+	ps, err := s.AnnounceTraversal(ctx, t.md.ID, impliedPort)
 	if err != nil {
 		return err
 	}
@@ -1482,8 +1503,10 @@ func (t *torrent) announceToDht(ctx context.Context, s *dht.Server, impliedPort 
 	defer ps.Close()
 	go t.consumeDhtAnnouncePeers(ctx, ps.Peers)
 
+	// the announce is done once the traversal and announce_peer have completed, the timeout is only the upper bound.
 	select {
 	case <-t.closed:
+	case <-ps.Finished():
 	case <-ctx.Done():
 		return context.Cause(ctx)
 	}
@@ -1502,24 +1525,56 @@ func (t *torrent) dhtAnnouncer(s *dht.Server) {
 	defer loop.End()
 	trace.Logf(ctx, "torrent.infohash", "%s", t.md.ID.String())
 
-	errdelay := time.Duration(0) // for the first run 0 delay to immediately find peers
+	var (
+		errdelay = time.Duration(0) // for the first run 0 delay to immediately find peers
+		// nodes expire announced peers after about 30 minutes (BEP 5), announcing more often only adds traffic.
+		interval = 30 * time.Minute
+		// peers wanted does not restart an announce sooner than this after the last one started.
+		minspacing = 5 * time.Minute
+		failures   = backoffx.New(backoffx.Exponential(time.Minute), backoffx.Maximum(15*time.Minute))
+		attempt    = 0
+		started    time.Time
+	)
+
+	seen := t.wantpeers.Generation()
 	for {
 		t.cln.config.debug().Println("dht ancouncer waiting for peers event", s.DynamicAddrPort(), t.md.ID)
-		select {
-		case <-t.closed:
+		switch err := asyncx.WaitFor(ctx, t.wantpeers, seen, errdelay); {
+		case errors.Is(err, asyncx.ErrWakeupClosed):
 			trace.Logf(ctx, "dht.announcer", "torrent closed addr=%s infohash=%s", s.DynamicAddrPort(), t.md.ID)
 			return
-		case <-time.After(errdelay):
-			trace.Logf(ctx, "dht.announcer", "delay elapsed addr=%s infohash=%s", s.DynamicAddrPort(), t.md.ID)
-		case <-t.wantPeersEvent:
+		case err == nil:
 			t.cln.config.debug().Println("dht ancouncing peers wanted event", s.DynamicAddrPort(), t.md.ID)
 			trace.Logf(ctx, "dht.announcer", "peers wanted addr=%s infohash=%s", s.DynamicAddrPort(), t.md.ID)
+
+			// wanting peers is common, the swarm of the last traversal is still the best answer for a while.
+			if wait := minspacing - time.Since(started); wait > 0 {
+				trace.Logf(ctx, "dht.announcer", "too soon after the last announce, waiting=%s infohash=%s", wait, t.md.ID)
+				if err := asyncx.BlockUntil(ctx, t.wantpeers, wait); errors.Is(err, asyncx.ErrWakeupClosed) {
+					trace.Logf(ctx, "dht.announcer", "torrent closed addr=%s infohash=%s", s.DynamicAddrPort(), t.md.ID)
+					return
+				}
+			}
+		default:
+			trace.Logf(ctx, "dht.announcer", "delay elapsed addr=%s infohash=%s", s.DynamicAddrPort(), t.md.ID)
+		}
+
+		// before the work, a wake that happens while announcing is not lost and the next wait returns immediately.
+		seen = t.wantpeers.Generation()
+
+		// private torrents only find peers through their trackers, announcing the infohash to the public dht leaks it.
+		// the info may not be available when the announcer starts (magnets), so check on every pass.
+		if info := t.Info(); info != nil && langx.Zero(info.Private) {
+			trace.Logf(ctx, "dht.announcer", "private torrent, not announcing infohash=%s", t.md.ID)
+			return
 		}
 
 		t.stats.DHTAnnounce.Add(1)
+		started = time.Now()
 
 		if err := t.announceToDht(ctx, s, false); err == nil {
-			errdelay = time.Minute // when we succeeded wait unless a wantPeersEvent comes in.
+			attempt = 0
+			errdelay = interval + backoffx.Random(interval/10) // when we succeeded wait unless a wantPeersEvent comes in.
 			trace.Logf(ctx, "dht.announce.result", "outcome=%s next=%s addr=%s infohash=%s", traceDHTOutcome(err), errdelay, s.DynamicAddrPort(), t.md.ID)
 			t.cln.config.debug().Println("dht ancouncing completed", s.DynamicAddrPort(), t.md.ID)
 			t.openNewConns()
@@ -1531,7 +1586,8 @@ func (t *torrent) dhtAnnouncer(s *dht.Server) {
 			continue
 		} else {
 			t.cln.config.errors().Println(t, errorsx.Wrap(err, "error announcing to DHT"))
-			errdelay = time.Second
+			errdelay = failures.Backoff(attempt)
+			attempt++
 			trace.Logf(ctx, "dht.announce.result", "outcome=%s next=%s infohash=%s", traceDHTOutcome(err), errdelay, t.md.ID)
 			continue
 		}
@@ -1547,6 +1603,7 @@ func (t *torrent) Stats() Stats {
 func (t *torrent) statsLocked() (ret Stats) {
 	conns := t.conns.list()
 	ret.Seeding = t.seeding()
+	ret.Trackers = len(t.md.Trackers)
 	ret.ActivePeers = len(conns)
 	ret.Seeders = slicesx.Reduce(0, func(sum int, c *connection) int {
 		if c.peerSentHaveAll.Load() {
@@ -1558,7 +1615,7 @@ func (t *torrent) statsLocked() (ret Stats) {
 	ret.PendingPeers, ret.HalfOpenPeers = t.peers.Stats()
 	ret.LastConnection = langx.Zero(t.lastConnection.Load())
 	ret.LastActivity = langx.Zero(t.lastActivity.Load())
-	t.chunks.Read(copSnapshot(&ret))
+	t.chunks.Read(rcoptSnapshot(&ret))
 
 	// TODO: these can be moved to the connections directly.
 	// moving it will reduce the need to iterate the connections
@@ -1568,6 +1625,16 @@ func (t *torrent) statsLocked() (ret Stats) {
 	ret.TotalPeers = t.numTotalPeers()
 
 	ret.ConnStats = t.stats.Copy()
+
+	t.webseedMu.RLock()
+	for _, w := range t.webseeds {
+		ret.Webseeds++
+		ret.WebseedBytes += w.bytesFetched.Load()
+		ret.WebseedChunks += w.chunksFetched.Load()
+		ret.WebseedErrors += w.errors.Load()
+	}
+	t.webseedMu.RUnlock()
+
 	return ret
 }
 
@@ -1670,7 +1737,10 @@ func (t *torrent) wantConns() bool {
 	default:
 	}
 
-	if !t.seeding() && !t.needData() {
+	// once we have everything there is nothing to gain from dialing out. the peers we find are mostly
+	// seeders, which have nothing for us and drop the connection straight away, and we are dialing
+	// them again as soon as the peer pool refills. incoming connections are still accepted for seeding.
+	if !t.needData() {
 		return false
 	}
 
@@ -1688,7 +1758,7 @@ func (t *torrent) wantConns() bool {
 // Start the process of connecting to the given peer for the given torrent if
 // appropriate.
 func (t *torrent) initiateConn(ctx context.Context, peer Peer) {
-	if t.cln.dht.ID(peer.AddrPort).Cmp(peer.ID) == 0 {
+	if t.cln.config.dht.ID(peer.AddrPort).Cmp(peer.ID) == 0 {
 		t.cln.config.debug().Println("skipping connection to self based on peer id")
 		return
 	}
@@ -1712,7 +1782,7 @@ func (t *torrent) initiateConn(ctx context.Context, peer Peer) {
 
 		t.peers.Loaned(peer)
 
-		// outgoing connection has a dial rate limit
+		// outgoing connections are bounded by the dial pool, there is no dial rate limit.
 		if err := t.cln.outgoingConnection(ctx, t, peer); err == nil {
 			t.cln.config.debug().Printf("outgoing connection completed\n")
 			return
@@ -1735,53 +1805,44 @@ func (t *torrent) dialTimeout() time.Duration {
 }
 
 func (t *torrent) piece(i int) *metainfo.Piece {
-	if t.info == nil {
+	info := t.info.Load()
+	if info == nil {
 		return nil
 	}
 
-	tmp := t.info.Piece(i)
+	tmp := info.Piece(i)
 	return &tmp
 }
 
 // Returns a channel that is closed when the info (.Info()) for the torrent
 // has become available.
 func (t *torrent) GotInfo() <-chan struct{} {
-	m := make(chan struct{})
-	go func() {
-		t.event.L.Lock()
-		defer func() {
-			t.event.L.Unlock()
-			close(m)
-		}()
-
-		for !t.metainfoAvailable.Load() {
-			t.event.Wait()
-			select {
-			case <-t.closed:
-				return
-			default:
-			}
-		}
-	}()
-	return m
+	return t.gotinfo.Done()
 }
 
 // Returns the metainfo info dictionary, or nil if it's not yet available.
 func (t *torrent) Info() *metainfo.Info {
 	t.rLock()
 	defer t.rUnlock()
-	return t.info
+	return t.info.Load()
+}
+
+// private reports whether the torrent is marked private (BEP 27). false until the info is available.
+func (t *torrent) private() bool {
+	info := t.Info()
+	return info != nil && langx.Zero(info.Private)
 }
 
 // The completed length of all the torrent data, in all its files. This is
 // derived from the torrent info, when it is available.
 func (t *torrent) Length() int64 {
-	return t.info.TotalLength()
+	return t.info.Load().TotalLength()
 }
 
 func (t *torrent) initFiles() {
 	var offset int64
-	for _, fi := range t.info.UpvertedFiles() {
+	info := t.info.Load()
+	for _, fi := range info.UpvertedFiles() {
 		var path []string
 		if len(fi.PathUTF8) != 0 {
 			path = fi.PathUTF8
@@ -1790,7 +1851,7 @@ func (t *torrent) initFiles() {
 		}
 		t.files = append(t.files, &File{
 			t,
-			strings.Join(append([]string{t.info.Name}, path...), "/"),
+			strings.Join(append([]string{info.Name}, path...), "/"),
 			offset,
 			fi.Length,
 			fi,
@@ -1815,14 +1876,20 @@ func (t *torrent) String() string {
 }
 
 func (t *torrent) ping(addr net.UDPAddr) {
-	if !t.cln.dht.Available() {
+	if !t.cln.config.dht.Available() {
 		return
 	}
 
-	go func() {
-		ret := dht.Ping3S(context.Background(), t.cln.dht, addr.AddrPort(), t.cln.dht.ID(addr.AddrPort()))
+	qctx, done := context.WithTimeout(context.Background(), time.Second)
+	defer done()
+
+	if err := t.tasks.MaybeRun(qctx, func(ctx context.Context) error {
+		ret := dht.Ping3S(ctx, t.cln.config.dht, addr.AddrPort(), t.cln.config.dht.ID(addr.AddrPort()))
 		if errorsx.Ignore(ret.Err, context.DeadlineExceeded) != nil {
 			t.cln.config.debug().Println("failed to ping address", ret.Err)
 		}
-	}()
+		return nil
+	}); err != nil {
+		t.cln.config.debug().Println("failed to queue ping", err)
+	}
 }

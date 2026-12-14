@@ -20,12 +20,13 @@ import (
 )
 
 type socketbinding struct {
-	pc               net.PacketConn
-	id               *atomic.Pointer[int160.T]
-	dynamicaddr      *atomic.Pointer[netip.AddrPort]
-	table            *table
-	log              logging
-	bootstrappingNow bool
+	pc          net.PacketConn
+	id          *atomic.Pointer[int160.T]
+	dynamicaddr *atomic.Pointer[netip.AddrPort]
+	table       *table
+	log         logging
+	retryon     func(error) bool // see OptionRetryOn.
+	passive     bool             // never sends queries, see OptionPassive.
 }
 
 func (b *socketbinding) logger() logging {
@@ -57,7 +58,11 @@ func (b *socketbinding) Routing() *table {
 }
 
 func (b *socketbinding) SendToNode(ctx context.Context, buf []byte, node Addr, maximum int) (bool, error) {
-	n, err := repeatsend(ctx, b.pc, node.Raw(), buf, defaultQueryResendDelay(), maximum)
+	if b.passive {
+		return false, errorsx.New("passive dht server cannot send queries")
+	}
+
+	n, err := repeatsend(ctx, b.pc, node.Raw(), buf, defaultQueryResendDelay(), maximum, b.retryon)
 	if err != nil {
 		return false, err
 	}
@@ -115,31 +120,23 @@ func (b *socketbinding) notBadNodes() iter.Seq[*node] {
 }
 
 // updateNode updates the node in this binding's routing table, adding it if appropriate.
-func (b *socketbinding) updateNode(addr Addr, id *krpc.ID, tryAdd bool, update func(*node)) (err error) {
-	if id == nil {
-		return errors.New("id is nil")
-	}
-
-	if bestaddr := b.AddrPort(); !netx.Reachable(addr.AddrPort(), bestaddr) {
-		return fmt.Errorf("node not allowed in this table: %s - %s", bestaddr, addr.AddrPort())
+func (b *socketbinding) updateNode(u *node, tryAdd bool, update func(*node)) (err error) {
+	if bestaddr := b.AddrPort(); !netx.Reachable(u.Addr.AddrPort(), bestaddr) {
+		return fmt.Errorf("node not allowed in this table: %s - %s", bestaddr, u.Addr.AddrPort())
 	}
 
 	root := langx.Zero(b.id.Load())
-	_id := int160.FromByteArray(*id)
-	n := b.table.getNode(root, addr, _id)
+	n := b.table.getNode(root, u.Addr, u.Id)
 	missing := n == nil
 
 	if missing {
 		if !tryAdd {
 			return errors.New("node not present and add flag false")
 		}
-		if _id == root {
+		if u.Id == root {
 			return errors.New("can't store own id in routing table")
 		}
-		n = &node{nodeKey: nodeKey{
-			Id:   _id,
-			Addr: addr,
-		}}
+		n = u
 	}
 
 	update(n)
@@ -160,23 +157,31 @@ func (binding *socketbinding) shouldStopRefreshingBucket(bucketIndex int) bool {
 	})
 }
 
-func (binding *socketbinding) pingQuestionableNodesInBucket(q Queryer, bucketIndex int) {
+func (binding *socketbinding) pingQuestionableNodesInBucket(ctx context.Context, s *Server, bucketIndex int) {
 	b := &binding.table.buckets[bucketIndex]
 	root := binding.ID()
 	var wg sync.WaitGroup
 	b.EachNode(func(n *node) bool {
-		if binding.table.isQuestionable(root, n) {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				ctx, done := context.WithTimeout(context.Background(), 15*time.Second)
-				defer done()
-				err := binding.questionableNodePing(ctx, q, n.Addr, n.Id.AsByteArray()).Err
-				if err != nil {
-					binding.logger().Printf("error pinging questionable node in bucket %v: %v", bucketIndex, err)
-				}
-			}()
+		if !binding.table.isQuestionable(root, n) {
+			return true
 		}
+
+		wg.Add(1)
+		err := s.tasks.Run(ctx, func(ctx context.Context) error {
+			defer wg.Done()
+			ctx, done := context.WithTimeout(ctx, 15*time.Second)
+			defer done()
+			err := binding.questionableNodePing(ctx, s, n.Addr, n.Id.AsByteArray()).Err
+			if err != nil {
+				binding.logger().Printf("error pinging questionable node in bucket %v: %v", bucketIndex, err)
+			}
+			return nil
+		})
+		if err != nil {
+			wg.Done()
+			return false
+		}
+
 		return true
 	})
 	wg.Wait()
@@ -195,7 +200,7 @@ func (binding *socketbinding) questionableNodePing(ctx context.Context, q Querye
 	if res.Err == nil && res.Reply.R != nil {
 		binding.NodeRespondedToPing(addr, res.Reply.R.ID.Int160())
 	} else {
-		errorsx.Log(errorsx.Wrap(binding.updateNode(addr, &id, false, func(n *node) {
+		errorsx.Log(errorsx.Wrap(binding.updateNode(NodeFromAddr(addr, id), false, func(n *node) {
 			n.failedLastQuestionablePing = true
 		}), "failed to update questionable node"))
 	}

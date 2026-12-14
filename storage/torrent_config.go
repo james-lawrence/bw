@@ -26,7 +26,7 @@ const metadataDir = ".metadata"
 type TorrentOption func(*TorrentConfig)
 
 // TorrentOptionBind set listener binder for the torrent.
-func TorrentOptionBind(b torrent.Binder) TorrentOption {
+func TorrentOptionBind(b torrent.Bindable) TorrentOption {
 	return func(c *TorrentConfig) {
 		c.b = b
 	}
@@ -81,7 +81,7 @@ func NewTorrent(cls cluster, options ...TorrentOption) (c TorrentConfig, err err
 		)),
 	)
 
-	if c.client, err = c.b.Bind(torrent.NewClient(c.ClientConfig)); err != nil {
+	if c.client, err = torrent.NewGateway(c.b).BindMaybe(torrent.NewClient(c.ClientConfig)); err != nil {
 		return c, errors.WithStack(err)
 	}
 
@@ -94,7 +94,7 @@ func NewTorrent(cls cluster, options ...TorrentOption) (c TorrentConfig, err err
 
 // TorrentConfig ...
 type TorrentConfig struct {
-	b        torrent.Binder
+	b        torrent.Bindable
 	c        cluster
 	dir      string
 	metadata torrent.MetadataStore

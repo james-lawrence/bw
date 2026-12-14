@@ -17,18 +17,6 @@ type querier struct {
 	s  Queryer
 }
 
-func (q querier) Query(ctx context.Context, addr krpc.NodeAddr, target int160.T, scrape bool) traversal2.QueryResult {
-	res := FindPeers(ctx, q.s, NewAddr(addr.AddrPort), q.id.AsByteArray(), target.AsByteArray(), scrape)
-	r := res.Reply.R
-
-	if r == nil {
-		return traversal2.QueryResult{}
-	}
-
-	return traversal2.QueryResult{
-		IP:           res.Reply.IP.AddrPort,
-		ResponseFrom: &krpc.NodeInfo{Addr: addr, ID: r.ID},
-		Nodes:        append(r.Nodes6, r.Nodes...),
-		Peers:        r.Values,
-	}
+func (q querier) Query(ctx context.Context, addr krpc.NodeAddr, target int160.T, scrape bool) (traversal2.QueryResult, error) {
+	return FindPeers(ctx, q.s, NewAddr(addr.AddrPort), q.id.AsByteArray(), target.AsByteArray(), scrape).TraversalQueryResult(addr)
 }
